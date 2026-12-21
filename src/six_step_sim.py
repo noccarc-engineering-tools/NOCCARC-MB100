@@ -77,7 +77,7 @@ def _st_foc_monitor_dir():
             if os.path.isdir(folder):
                 return folder
     here = os.path.dirname(os.path.abspath(__file__))
-    # EngineeringTool repo: src/st_foc_monitor beside this file.
+    # NOCCARC-MB100 repo: src/st_foc_monitor beside this file.
     # Lab repo: sim/ and tools/st_foc_monitor side by side.
     beside = os.path.join(here, "st_foc_monitor")
     if os.path.isfile(os.path.join(beside, "link.py")):

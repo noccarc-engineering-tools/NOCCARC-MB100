@@ -7,7 +7,7 @@ import threading
 import time
 import unittest
 
-# Modules sit beside this file (lab repo) or in ../src/st_foc_monitor (EngineeringTool tests/).
+# Modules sit beside this file (lab repo) or in ../src/st_foc_monitor (NOCCARC-MB100 repo tests/).
 _HERE = os.path.dirname(os.path.abspath(__file__))
 for _dir in (os.path.join(_HERE, "..", "src", "st_foc_monitor"), _HERE):
     if os.path.isfile(os.path.join(_dir, "link.py")):

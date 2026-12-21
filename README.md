@@ -1,4 +1,4 @@
-# EngineeringTool — NOCCARC-MB100 Drive Link + Studio
+# NOCCARC-MB100 — Drive Link + Studio
 
 Bench tool for the MB100 blower driver:
 
@@ -9,16 +9,16 @@ Bench tool for the MB100 blower driver:
 
 Download the installer. No Python needed. Install steps for Windows and Linux are in [scripts/README.md](scripts/README.md).
 
-- Windows: [NOCCARC-MB100-Setup.exe](https://github.com/noccarc-engineering-tools/EngineeringTool/releases/download/installer/NOCCARC-MB100-Setup.exe)
-- Linux: [NOCCARC-MB100-Setup.run](https://github.com/noccarc-engineering-tools/EngineeringTool/releases/download/installer-linux/NOCCARC-MB100-Setup.run)
+- Windows: [NOCCARC-MB100-Setup.exe](https://github.com/noccarc-engineering-tools/NOCCARC-MB100/releases/download/installer/NOCCARC-MB100-Setup.exe)
+- Linux: [NOCCARC-MB100-Setup.run](https://github.com/noccarc-engineering-tools/NOCCARC-MB100/releases/download/installer-linux/NOCCARC-MB100-Setup.run)
 
 ## Run from source
 
 Needs Python 3.12 or 3.13. On Linux, also `sudo apt install python3-tk`.
 
 ```bash
-git clone https://github.com/noccarc-engineering-tools/EngineeringTool.git
-cd EngineeringTool
+git clone https://github.com/noccarc-engineering-tools/NOCCARC-MB100.git
+cd NOCCARC-MB100
 python -m pip install -r requirements.txt
 python src/six_step_sim.py
 ```

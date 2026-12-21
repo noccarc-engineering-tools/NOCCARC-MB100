@@ -6,7 +6,7 @@ set -euo pipefail
 PACKAGING="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$PACKAGING/.." && pwd)"
 if [[ -f "$ROOT/src/six_step_sim.py" ]]; then
-  # EngineeringTool repo: scripts/ beside src/, one requirements.txt
+  # NOCCARC-MB100 repo: scripts/ beside src/, one requirements.txt
   REPO="$ROOT"
   NATIVE="$REPO/src/st_foc_monitor/native"
   REQUIREMENTS=("$REPO/requirements.txt")

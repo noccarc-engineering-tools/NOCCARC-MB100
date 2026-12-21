@@ -6,7 +6,7 @@
 # tagged "installer-linux" (one file only, never committed to git history).
 # Usage: make_setup_linux.sh [DIST_DIR] [--repo owner/name] [--skip-publish]
 # Repo comes from --repo, else release_repo.txt beside this script,
-# else ../config/release_repo.txt (EngineeringTool layout).
+# else ../config/release_repo.txt (NOCCARC-MB100 repo layout).
 set -euo pipefail
 PACKAGING="$(cd "$(dirname "$0")" && pwd)"
 DIST_DIR=""

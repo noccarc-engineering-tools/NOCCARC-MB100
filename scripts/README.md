@@ -7,7 +7,7 @@ No Python or admin rights needed. The installer replaces any older version.
 ### Windows 10/11
 
 1. Download **NOCCARC-MB100-Setup.exe**:
-   `https://github.com/noccarc-engineering-tools/EngineeringTool/releases/download/installer/NOCCARC-MB100-Setup.exe`
+   `https://github.com/noccarc-engineering-tools/NOCCARC-MB100/releases/download/installer/NOCCARC-MB100-Setup.exe`
 2. Double-click it → **OK** → **Yes** to launch.
 
 If Windows shows "Windows protected your PC", click **More info → Run anyway**. The installer isn't code-signed yet.
@@ -17,7 +17,7 @@ If NOCCARC-MB100 is open, setup asks you to close it first (save any capture), t
 ### Linux (Ubuntu 22.04+ / Debian 12, x86-64)
 
 1. Download **NOCCARC-MB100-Setup.run**:
-   `https://github.com/noccarc-engineering-tools/EngineeringTool/releases/download/installer-linux/NOCCARC-MB100-Setup.run`
+   `https://github.com/noccarc-engineering-tools/NOCCARC-MB100/releases/download/installer-linux/NOCCARC-MB100-Setup.run`
 2. Open a terminal and paste:
 
    ```bash

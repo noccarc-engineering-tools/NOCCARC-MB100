@@ -2,7 +2,7 @@
 # PyInstaller spec: Drive Link + Studio (NOCCARC-MB100)
 # Run through build_windows.ps1 / build_linux.sh.
 # Works in both layouts:
-#   EngineeringTool repo: scripts/<this spec>, src/six_step_sim.py, src/st_foc_monitor/
+#   NOCCARC-MB100 repo: scripts/<this spec>, src/six_step_sim.py, src/st_foc_monitor/
 #   Lab repo:             sim/packaging/<this spec>, sim/six_step_sim.py, tools/st_foc_monitor/
 
 import glob

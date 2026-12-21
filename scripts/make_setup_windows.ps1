@@ -4,7 +4,7 @@
 # After the build, the new Setup.exe replaces the asset on the GitHub release
 # tagged "installer" (one file only, never committed to git history).
 # Repo comes from -Repo, else release_repo.txt beside this script,
-# else ../config/release_repo.txt (EngineeringTool layout).
+# else ../config/release_repo.txt (NOCCARC-MB100 repo layout).
 # -SkipPublish builds locally without uploading (bench test builds).
 
 param(

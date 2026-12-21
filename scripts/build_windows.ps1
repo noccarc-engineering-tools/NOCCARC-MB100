@@ -5,7 +5,7 @@ $ErrorActionPreference = "Stop"
 $Packaging = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Root = Split-Path -Parent $Packaging
 if (Test-Path (Join-Path $Root "src\six_step_sim.py")) {
-  # EngineeringTool repo: scripts/ beside src/, one requirements.txt
+  # NOCCARC-MB100 repo: scripts/ beside src/, one requirements.txt
   $Repo = $Root
   $Requirements = @(Join-Path $Repo "requirements.txt")
 } else {

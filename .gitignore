@@ -1,0 +1,40 @@
+# Build output and installers (installers go to GitHub Releases, never git)
+build/
+dist/
+*.exe
+*.run
+*.zip
+*.spec.bak
+scripts/last_dist.txt
+scripts/last_setup.txt
+
+# Linux native builds (build_linux.sh compiles these)
+src/st_foc_monitor/native/*.so
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+
+# Captures and logs from bench runs
+Studio_Capture_*/
+ST_FOC_Snapshot_*/
+*.log
+
+# Personal editor / AI assistant settings: keep locally, never shared
+.vscode/
+.idea/
+.cursor/
+.theia/
+.claude/
+CLAUDE.md
+CLAUDE.local.md
+.cursorrules
+*.code-workspace
+
+# OS
+Thumbs.db
+desktop.ini
+.DS_Store

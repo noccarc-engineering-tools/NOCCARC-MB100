@@ -1,0 +1,10 @@
+LIBRARY swd_txn.dll
+
+EXPORTS
+swd_txn_close
+swd_txn_open
+swd_txn_post_auto
+swd_txn_read
+swd_txn_read_many
+swd_txn_stats
+swd_txn_write

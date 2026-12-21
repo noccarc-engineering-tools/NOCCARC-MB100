@@ -1,0 +1,10 @@
+# Drive Link runtime (sim)
+pyserial>=3.5
+pillow>=10.0.0
+
+# Studio (also listed under tools/st_foc_monitor/requirements.txt)
+pyelftools>=0.30
+pyocd>=0.36.0
+
+# Packaging (build machine only)
+# pyinstaller>=6.0

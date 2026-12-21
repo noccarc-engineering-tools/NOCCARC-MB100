@@ -1,0 +1,5 @@
+LIBRARY uart_tx.dll
+
+EXPORTS
+uart_tx_gap_us
+uart_tx_write

@@ -743,8 +743,11 @@ class BoardLink:
         # Two refused reads and never a good one: this firmware has no mode command.
         self._mode_bad = 0
         self._mode_ok = False
-        # Firmware before 1.42 has no drive callback. One failed read stops the polling.
+        # Firmware before 1.42 has no drive callback. Two failed reads and never a good
+        # one stop the polling. After a good one, a lost reply is only a lost reply.
         self._drive_ok = True
+        self._drive_seen = False
+        self._drive_bad = 0
         self._drive_next = 0.0
         # Set at connect. Firmware before 1.134 has no version or edge log.
         self._edge_ok = False
@@ -975,10 +978,10 @@ class BoardLink:
                     try:
                         self._drive(DRIVE_SS_STOP)
                     except (ValueError, serial.SerialException, OSError):
-                        self._drive_ok = False
+                        self._drive_lost()
                 self._emit("status", "stop sent")
             elif name == "source":
-                self._drive(DRIVE_SOURCE, command[1])
+                self._set_source(int(command[1]))
             elif name == "test_duty":
                 self._drive(DRIVE_TEST_DUTY, command[1])
             elif name == "ss_stop":
@@ -1005,6 +1008,27 @@ class BoardLink:
                 self._set_mode(int(command[1]), int(command[2]) if len(command) > 2 else 0)
         except (ValueError, serial.SerialException, OSError) as exc:
             self._emit("status", str(exc))
+
+    def _drive_lost(self):
+        self._drive_bad += 1
+        if self._drive_bad >= 2 and not self._drive_seen:
+            self._drive_ok = False
+
+    def _set_source(self, code):
+        """Send the speed input and take it only from the board's own reply."""
+        error = "no reply"
+        for _attempt in range(MODE_TRIES):
+            if self._stop.is_set():
+                return
+            try:
+                report = self._drive(DRIVE_SOURCE, code)
+                if report["source"] == code or report["status"] != 0:
+                    return
+                error = "board stays on %s" % report["source_name"]
+            except (ValueError, serial.SerialException, OSError) as exc:
+                error = str(exc)
+                self._clear_input()
+        self._emit("source_failed", {"asked": code, "error": error})
 
     def _set_mode(self, code, request=0):
         """Send a mode and read back what the board runs. 0 only reads.
@@ -1069,6 +1093,7 @@ class BoardLink:
         """Send one drive command and report the reply. A refused set reports status 1."""
         report = parse_drive(self._transact(drive_payload(cmd, value)))
         self._drive_ok = True
+        self._drive_seen = True
         report["cmd"] = int(cmd)
         self._emit("drive", report)
         return report
@@ -1172,7 +1197,7 @@ class BoardLink:
             try:
                 self._drive(DRIVE_READ)
             except (ValueError, serial.SerialException, OSError):
-                self._drive_ok = False
+                self._drive_lost()
         if self._speed_pending():
             return
         self._poll_fault()

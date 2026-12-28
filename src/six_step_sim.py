@@ -2344,6 +2344,8 @@ class DriveLink:
         if duration < 0 or duration > 65535:
             self.status_lbl.configure(text="Duration is 0 to 65535 ms")
             return
+        if rpm != 0 and self._st_rpm_blocked():
+            return
         self.st_sent_ramp = rpm
         self.st_sent_ramp_ms = duration
         self._st_use_python()
@@ -2411,6 +2413,14 @@ class DriveLink:
         self.st_board.send(("offset", offset))
         self.status_lbl.configure(text="Six-step offset %d sent" % offset)
 
+    def _st_rpm_blocked(self):
+        """The rpm box works only while Speed from is Python. Stop always works."""
+        source = self.st_source.get()
+        if source == "Python":
+            return False
+        self._set_status("Not sent: Speed from is %s. Pick Python." % source)
+        return True
+
     def _st_use_python(self):
         """Put the board on the Python source before a speed goes out.
 
@@ -2424,7 +2434,7 @@ class DriveLink:
 
     def _show_st_drive(self, report):
         self.st_board_source = report["source"]
-        text = "%s %.1f%%→%d rpm%s | 6-step %s, duty %.1f%%%s, Hall %d step %d, limit %d" % (
+        text = "Board input: %s %.1f%%→%d rpm%s | 6-step %s, duty %.1f%%%s, Hall %d step %d, limit %d" % (
             report["source_name"],
             report["si_duty_pct"],
             report["si_target_rpm"],
@@ -2436,7 +2446,9 @@ class DriveLink:
             report["step"],
             report["limit_count"],
         )
-        self.st_drive_lbl.configure(text=text)
+        # Red: the board does not use the input picked here, e.g. after its restart.
+        same = report["source"] == ST_SOURCE_CODE.get(self.st_source.get())
+        self.st_drive_lbl.configure(text=text, fg="#111827" if same else "#b91c1c")
         # Six-step stops are not MCSDK faults. Put them on the main status line.
         ss = report.get("ss_status")
         if ss in (4, 5, 6, 7, 8):
@@ -2597,6 +2609,8 @@ class DriveLink:
                     self._show_st_mode(payload)
                 elif kind == "mode_failed":
                     self._st_mode_failed(payload)
+                elif kind == "source_failed":
+                    self.status_lbl.configure(text="Speed input NOT set: %s. Pick it again." % payload["error"])
                 elif kind == "drive":
                     self._show_st_drive(payload)
                 elif kind == "board_info":
@@ -2750,6 +2764,10 @@ class DriveLink:
                 self.st_sent_speed = 0
                 self._arm_response(0)
                 self._set_status("Studio ST stop")
+                return
+            if self._st_rpm_blocked():
+                # The same rpm must go out later, once Python is picked.
+                self._studio_last_rpm = None
                 return
             meas = self._st_meas_rpm()
             force_run = (
@@ -3218,6 +3236,8 @@ class DriveLink:
                 self.st_sent_speed = 0
                 self._arm_response(0)
                 self.status_lbl.configure(text="ST stop")
+                return
+            if self._st_rpm_blocked():
                 return
             meas = self._st_meas_rpm()
             force_run = (

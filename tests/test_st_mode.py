@@ -27,6 +27,9 @@ class Board:
         self.lose_request = self.lose_reply = self.late = 0
         self.late_s, self.refuse, self.old, self.slow_until = 0.55, False, False, 0.0
         self.then, self.silent, self.short = None, False, 0
+        # Speed input: 0 Python, 1 PWM, 2 test duty. The board powers up on PWM.
+        self.drive, self.source, self.source_asked, self.speeds = True, 1, [], []
+        self.lose_source = self.lose_drive = 0
 
     @property
     def in_waiting(self):
@@ -99,6 +102,19 @@ class Board:
             body = struct.pack("<hhhhiiHhf", 0, 0, 0, 0, 1600, 1600, 24, 30, 1.0)
             body += struct.pack("<HiHI", 6, 1600, 0, 0) + b"\0"
             return self.reply(body)
+        if command == link.motor_command(link.DRIVE) and self.drive:
+            if data[2] == link.DRIVE_SOURCE:
+                self.source_asked.append(data[3])
+                if self.lose_source:
+                    self.lose_source -= 1
+                    return None
+                self.source = data[3]
+            elif self.lose_drive:
+                self.lose_drive -= 1
+                return None
+            return self.reply(bytes([self.source, 1]) + bytes(15))
+        if command == link.motor_command(link.SET_DATA_ELEMENT):
+            self.speeds.append(struct.unpack_from("<i", data, 6)[0])
         if command in (link.motor_command(link.DRIVE), link.motor_command(link.EDGE)) or data[:2] == b"\x19\x01":
             return self.reply(b"\x02")
         return self.reply(b"\0")
@@ -283,6 +299,66 @@ class ModeTests(unittest.TestCase):
                 self.assertTrue(os.path.isfile(path))
             finally:
                 view.shutdown()
+
+    def pick_input(self, name):
+        self.ui.st_source.set(name)
+        self.ui._st_set_source()
+
+    def set_rpm(self, rpm):
+        self.ui.speed_var.set(str(rpm))
+        self.ui._start()
+
+    def test_input_type_and_rpm_box_in_every_mode(self):
+        self.open(HALL)
+        self.run_for(3, self.settled)
+        board, code = self.board, app.ST_SOURCE_CODE
+        # As before: type an rpm right after connect and press Set.
+        self.set_rpm(11000)
+        self.run_for(2, lambda: 11000 in board.speeds)
+        self.assertEqual((board.source, board.speeds[-1]), (0, 11000))
+        for step, mode in enumerate(("Six-step", "Sensorless", "Hall FOC")):
+            with self.subTest(mode=mode):
+                self.ui._choose_mode(mode)
+                self.run_for(3, self.settled)
+                for name in ("PWM input", "Test duty"):
+                    self.pick_input(name)
+                    self.run_for(2, lambda: self.ui.st_board_source == code[name])
+                    sent = len(board.speeds)
+                    self.set_rpm(22000)
+                    self.run_for(0.2)
+                    self.assertEqual(board.source, code[name])
+                    self.assertEqual(len(board.speeds), sent)
+                    self.assertIn("Pick Python", self.ui.status_lbl["text"])
+                self.pick_input("Python")
+                self.set_rpm(30000 + step)
+                self.run_for(2, lambda: 30000 + step in board.speeds)
+                self.assertEqual((board.source, board.speeds[-1]), (0, 30000 + step))
+
+    def test_input_type_with_lost_packets_and_restart(self):
+        self.open(HALL)
+        self.run_for(3, self.settled)
+        self.pick_input("Python")
+        self.run_for(2, lambda: self.ui.st_board_source == 0)
+        self.board.lose_source = 1
+        self.pick_input("PWM input")
+        self.run_for(3, lambda: self.ui.st_board_source == 1)
+        self.assertEqual((self.board.source, self.board.source_asked.count(1)), (1, 2))
+        self.pick_input("Python")
+        self.run_for(2, lambda: self.ui.st_board_source == 0)
+        # One lost status reply, then the board restarts on PWM.
+        self.board.lose_drive = 1
+        self.run_for(3, lambda: self.board.lose_drive == 0)
+        self.board.source = 1
+        self.run_for(3, lambda: self.ui.st_board_source == 1)
+        self.assertEqual(self.ui.st_board_source, 1)
+        self.assertEqual(str(self.ui.st_drive_lbl["fg"]), "#b91c1c")
+        self.set_rpm(25000)
+        self.run_for(2, lambda: 25000 in self.board.speeds)
+        self.assertEqual((self.board.source, self.board.speeds[-1]), (0, 25000))
+        self.board.lose_source = 99
+        self.pick_input("PWM input")
+        self.run_for(4, lambda: "NOT set" in self.ui.status_lbl["text"])
+        self.assertIn("Speed input NOT set", self.ui.status_lbl["text"])
 
 
 if __name__ == "__main__":

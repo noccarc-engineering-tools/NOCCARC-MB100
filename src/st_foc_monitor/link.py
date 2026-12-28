@@ -52,6 +52,38 @@ DRIVE_TEST_DUTY = 2
 DRIVE_SS_STOP = 3
 DRIVE_SS_OFFSET = 4
 DRIVE_POLL_S = 0.5
+# MCP user callback 2 (firmware 1.134+): version, MCU time and the Hall edge log.
+EDGE = 0x110
+EDGE_INFO = 0
+EDGE_HEADER = 1
+EDGE_ROWS = 2
+EDGE_CLEAR = 3
+EDGE_READ_MAX = 12
+# MCP user callback 3 (firmware 1.140+): fault word, counters, first and last fault.
+FAULT = 0x118
+FAULT_READ = 0
+FAULT_CLEAR = 1
+FAULT_POLL_S = 0.5
+FAULT_NAMES = (
+    (0x0001, "Hall signal"),
+    (0x0002, "Running sensorless after a Hall fault"),
+    (0x0004, "Blocked rotor"),
+    (0x0008, "30 A trip"),
+    (0x0010, "Overload"),
+    (0x0020, "Gate driver"),
+    (0x0040, "Watchdog reset"),
+    (0x0080, "Restart failed 3 times"),
+    (0x0100, "Six-step 30 A limit"),
+    (0x0200, "Bus voltage high"),
+    (0x0400, "Bus voltage low"),
+    (0x0800, "Temperature"),
+    (0x1000, "Speed signal"),
+    (0x2000, "Reverse rotation"),
+    (0x4000, "Software"),
+)
+FAULT_MODES = {0: "changing", 1: "six-step", 2: "Hall FOC", 3: "sensorless"}
+EDGE_KINDS = {1: "speed_jump", 2: "low_speed_reversal", 3: "steady_reference"}
+CPU_HZ = 170000000
 SOURCE_NAMES = {0: "Python", 1: "PWM input", 2: "Test duty"}
 # Same values as Inc/six_step.h.
 SIX_STEP_STATUS = {
@@ -89,6 +121,7 @@ REG_MOTOR_POWER = _reg(109, TYPE_32)
 REG_SPEED_RAMP = _reg(6, TYPE_RAW)
 # High 16 bits are the faults present now. Low 16 bits stay set until Fault Ack.
 REG_FAULTS = _reg(0, TYPE_32)
+REG_STATUS = _reg(1, 1 << 3)
 
 # Same bit values as Inc/mc_type.h.
 _FAULT_BITS = (
@@ -123,6 +156,8 @@ POLL_REGS = (
     REG_SPEED_RAMP,
     REG_FAULTS,
 )
+# Firmware 1.134+ adds the MCU time when the state register is asked for as well.
+POLL_REGS_TIME = POLL_REGS + (REG_STATUS,)
 
 _CRC4_8 = (
     0x00, 0x02, 0x04, 0x06, 0x08, 0x0A, 0x0C, 0x0E, 0x07, 0x05, 0x03, 0x01, 0x0F, 0x0D, 0x0B, 0x09,
@@ -306,6 +341,175 @@ def parse_drive(payload):
     }
 
 
+def edge_payload(cmd, *values):
+    """User command 2: command byte, then slot, first row and row count."""
+    return command_payload(EDGE) + bytes([int(cmd) & 0xFF] + [int(v) & 0xFF for v in values])
+
+
+def _edge_body(payload, size, what):
+    if not payload or payload[-1] != 0:
+        raise ValueError("%s refused (%s)" % (what, payload[-1] if payload else "empty"))
+    if len(payload) != size + 1:
+        raise ValueError("%s length %d" % (what, len(payload)))
+    return payload[:-1]
+
+
+def parse_edge_info(payload):
+    """Firmware version, MCU time and recorder counters."""
+    body = _edge_body(payload, 66, "edge info")
+    protocol, major, minor, tick = struct.unpack_from("<BBHI", body, 0)
+    edges, missed, flips, rejected, bad, latency, jumps = struct.unpack_from("<7I", body, 8)
+    arms, rate, done, slots, rows, trigger = struct.unpack_from("<HHBBBB", body, 36)
+    max_change, = struct.unpack_from("<H", body, 64)
+    return {
+        "protocol": protocol,
+        "firmware_version": "%d.%d" % (major, minor),
+        "firmware_build": body[44:64].decode("ascii", "replace").strip(),
+        "mcu_ms": tick,
+        "hall_edges": edges,
+        "hall_missed": missed,
+        "hall_dir_flips": flips,
+        "hall_not_stored": rejected,
+        "hall_bad_state": bad,
+        "hall_latency_max_us": round(latency * 1e6 / CPU_HZ, 2),
+        "speed_jumps": jumps,
+        "max_change_one_turn_rpm": round(max_change * rate * 60.0 / 65536.0),
+        "fall_arm_count": arms,
+        "speed_rate_hz": rate,
+        "slots_done": done,
+        "slots": slots,
+        "rows_per_slot": rows,
+        "trigger_row": trigger,
+    }
+
+
+def fault_payload(cmd):
+    """User command 3: 0 reads the fault record, 1 clears it."""
+    return command_payload(FAULT) + bytes([int(cmd) & 0xFF])
+
+
+def fault_names(word):
+    return [name for bit, name in FAULT_NAMES if int(word) & bit]
+
+
+def _fault_record(body, offset):
+    tick, bits, speed, target, iq, id_, vbus, temp, mode, hall, tries, state = struct.unpack_from(
+        "<IH4hHh4B", body, offset)
+    if bits == 0:
+        return None
+    return {
+        "mcu_ms": tick,
+        "bits": bits,
+        "faults": fault_names(bits),
+        "mode": FAULT_MODES.get(mode, str(mode)),
+        "hall_rpm": speed * RPM_PER_UNIT,
+        "target_rpm": target * RPM_PER_UNIT,
+        "iq_a": round(iq * CURRENT_A_PER_COUNT, 2),
+        "id_a": round(id_ * CURRENT_A_PER_COUNT, 2),
+        "vbus_v": round(vbus / 1000.0, 2),
+        "temp_c": temp,
+        "hall_state": hall,
+        "restart": tries,
+        "mc_state": state,
+    }
+
+
+def parse_fault(payload):
+    body = _edge_body(payload, 66, "fault record")
+    pins = body[1]
+    latched, active, events, tries, regain, regain_max, trip, zero = struct.unpack_from("<8H", body, 2)
+    limit_ms, = struct.unpack_from("<I", body, 18)
+    return {
+        "latched": latched,
+        "active": active,
+        "latched_names": fault_names(latched),
+        "active_names": fault_names(active),
+        "events": events,
+        "restarts": tries,
+        "regain_ms": regain,
+        "regain_max_ms": regain_max,
+        # COMP3 sees 3.33 mV per amp, on the 16-bit ADC scale.
+        "trip_a": round((trip - zero) * 3.3 / 65536.0 / (0.0005 * 20.0 / 3.0), 1),
+        "limit_ms": limit_ms,
+        "line_healthy": bool(pins & 1),
+        "driver_ok": bool(pins & 2),
+        "driver_ready": bool(pins & 4),
+        "first": _fault_record(body, 22),
+        "last": _fault_record(body, 44),
+    }
+
+
+def fault_summary(record):
+    """One line for the status bar. Empty when nothing is latched."""
+    if not record or not record["latched"]:
+        return ""
+    text = ("Fault now: " if record["active"] else "Fault logged: ") + ", ".join(
+        record["active_names"] or record["latched_names"])
+    text += "  (%d stop%s" % (record["events"], "" if record["events"] == 1 else "s")
+    if record["regain_ms"]:
+        text += ", back in %d ms" % record["regain_ms"]
+    return text + ")"
+
+
+def parse_edge_header(payload):
+    tick, mean, from_dpp, kind, slot = struct.unpack("<IhhBB", _edge_body(payload, 10, "edge slot"))
+    return {
+        "slot": slot,
+        "kind": EDGE_KINDS.get(kind, str(kind)),
+        "mcu_ms": tick,
+        "mean_rpm": mean * RPM_PER_UNIT,
+        "from_dpp": from_dpp,
+    }
+
+
+def parse_edge_rows(payload, count, rate_hz):
+    """16 bytes a row, oldest first. Speeds use the board's own speed rate."""
+    body = _edge_body(payload, 16 * count, "edge rows")
+    rows = []
+    for index in range(count):
+        ticks, avg, iq, id_, angle, pins_in, pins_out, state, flags = struct.unpack_from(
+            "<IhhhhBBBB", body, 16 * index)
+        rows.append({
+            "sector_us": ticks * 1e6 / CPU_HZ,
+            "sector_rpm": 10.0 * CPU_HZ / ticks if ticks else 0.0,
+            "avg_rpm": avg * rate_hz * 60.0 / 65536.0,
+            "iq_a": iq * CURRENT_A_PER_COUNT,
+            "id_a": id_ * CURRENT_A_PER_COUNT,
+            "angle_deg": angle * 360.0 / 65536.0,
+            "pins_enter": pins_in,
+            "pins_after": pins_out,
+            "state": state,
+            "missed": flags & 1,
+            "flip": (flags >> 1) & 1,
+            "not_stored": (flags >> 2) & 1,
+            "six_step": (flags >> 3) & 1,
+            "trigger": (flags >> 4) & 1,
+        })
+    return rows
+
+
+EDGE_CSV_KEYS = (
+    "sector_us", "sector_rpm", "avg_rpm", "iq_a", "id_a", "angle_deg",
+    "pins_enter", "pins_after", "state", "missed", "flip", "not_stored", "six_step", "trigger",
+)
+
+
+def edge_csv_lines(log):
+    """hall_edge_log.csv. t_us is 0 at the trigger edge, and it adds the sector times."""
+    yield "slot,kind,trigger_mcu_ms,mean_rpm,edge,t_us," + ",".join(EDGE_CSV_KEYS)
+    for slot in log["slots"]:
+        rows = slot["rows"]
+        zero = next((i for i, row in enumerate(rows) if row["trigger"]), 0)
+        base = sum(row["sector_us"] for row in rows[:zero + 1])
+        at = 0.0
+        for index, row in enumerate(rows):
+            at += row["sector_us"]
+            values = ["%.3f" % row[k] if isinstance(row[k], float) else str(row[k]) for k in EDGE_CSV_KEYS]
+            yield "%d,%s,%d,%d,%d,%.2f,%s" % (
+                slot["slot"], slot["kind"], slot["mcu_ms"], slot["mean_rpm"],
+                index - zero, at - base, ",".join(values))
+
+
 def frame(payload):
     header = data_header(len(payload))
     return struct.pack("<I", header) + payload
@@ -442,14 +646,22 @@ def parse_poll(payload):
     37 bytes is firmware 1.55: currents, speeds, bus, power, ramp, faults.
     39 and 43 are later images that added a command flag and a capture rpm.
     47 is the short fall block. 73 is the full 36-byte fall block.
+    78 is firmware 1.134: motor state, the fall block, then the MCU time in ms.
     The status byte stays last. The 1.55 poll does not ask for those words.
     """
-    if len(payload) not in (37, 39, 43, 47, 73):
+    if len(payload) not in (37, 39, 43, 47, 73, 78):
         raise ValueError("short reply (%d)" % len(payload))
     new_command = None
     si_target_rpm = None
     fall = None
-    if len(payload) == 73:
+    mc_state = None
+    mcu_ms = None
+    if len(payload) == 78:
+        mc_state = payload[36]
+        fall = _parse_fall(payload[37:73])
+        mcu_ms, = struct.unpack_from("<I", payload, 73)
+        payload = payload[:36] + payload[-1:]
+    elif len(payload) == 73:
         fall = _parse_fall(payload[36:72])
         payload = payload[:36] + payload[-1:]
     elif len(payload) == 47:
@@ -491,6 +703,8 @@ def parse_poll(payload):
         "fault": fault_text(faults),
         "new_command": new_command,
         "si_target_rpm": si_target_rpm,
+        "mc_state": mc_state,
+        "mcu_ms": mcu_ms,
     }
     sample.update(_fall_empty() if fall is None else fall)
     return sample
@@ -522,6 +736,12 @@ class BoardLink:
         # Firmware before 1.42 has no drive callback. One failed read stops the polling.
         self._drive_ok = True
         self._drive_next = 0.0
+        # Set at connect. Firmware before 1.134 has no version or edge log.
+        self._edge_ok = False
+        self._edge_job = None
+        # Set at connect. Firmware before 1.140 has no fault record.
+        self._fault_ok = False
+        self._fault_next = 0.0
         # Edge FIFO for speed/run/ramp (Tk never blocks; worker drains before poll).
         self._speed_lock = threading.Lock()
         self._speed_fifo = collections.deque()
@@ -618,7 +838,9 @@ class BoardLink:
         try:
             self._ser.reset_input_buffer()
             self._connect_session()
+            self._probe_edge()
             self._emit("status", "connected")
+            self._probe_fault()
             while not self._stop.is_set():
                 # 1) Control plane first (stop / mode / fault / close).
                 command = None
@@ -646,6 +868,7 @@ class BoardLink:
                 if self._speed_pending():
                     continue
                 self._poll()
+                self._edge_step()
         except (serial.SerialException, OSError) as exc:
             self._drop_commands()
             self._emit("status", str(exc))
@@ -754,8 +977,19 @@ class BoardLink:
                 self._drive(DRIVE_SS_OFFSET, command[1])
             elif name == "drive":
                 self._drive(DRIVE_READ)
+            elif name == "edge_clear":
+                if self._edge_ok:
+                    self._edge_job = None
+                    self._transact(edge_payload(EDGE_CLEAR))
+            elif name == "edge_read":
+                self._edge_job = self._edge_reader() if self._edge_ok else None
+                if self._edge_job is None:
+                    self._emit("edge_log", {"error": "this firmware has no edge log (needs 1.134 or later)"})
             elif name == "fault":
                 self._transact(command_payload(FAULT_ACK))
+                if self._fault_ok:
+                    self._transact(fault_payload(FAULT_CLEAR))
+                    self._fault_next = 0.0
                 self._emit("status", "fault clear sent")
             elif name == "mode":
                 if command[1] in (1, 2, 3):
@@ -778,12 +1012,90 @@ class BoardLink:
         self._emit("drive", report)
         return report
 
+    def _probe_edge(self):
+        """Ask for the firmware version once. An older image refuses user command 2."""
+        self._edge_ok = False
+        self._edge_job = None
+        for _attempt in range(3):
+            try:
+                info = parse_edge_info(self._transact(edge_payload(EDGE_INFO)))
+            except ValueError:
+                break
+            except (serial.SerialException, OSError):
+                continue
+            self._edge_ok = True
+            self._emit("board_info", info)
+            return
+        self._emit("board_info", None)
+
+    def _probe_fault(self):
+        """An older image refuses user command 3. Then it is not asked again."""
+        self._fault_ok = False
+        for _attempt in range(3):
+            try:
+                record = parse_fault(self._transact(fault_payload(FAULT_READ)))
+            except ValueError:
+                return
+            except (serial.SerialException, OSError):
+                continue
+            self._fault_ok = True
+            self._emit("fault_record", record)
+            return
+
+    def _poll_fault(self):
+        if not self._fault_ok or time.monotonic() < self._fault_next:
+            return
+        self._fault_next = time.monotonic() + FAULT_POLL_S
+        try:
+            self._emit("fault_record", parse_fault(self._transact(fault_payload(FAULT_READ))))
+        except (ValueError, serial.SerialException, OSError):
+            # One lost reply. The next poll asks again.
+            pass
+
+    def _edge_reader(self):
+        """One request per step, so the poll and the speed commands keep running."""
+        def ask(parse, payload, *extra):
+            for attempt in range(3):
+                try:
+                    return parse(self._transact(payload), *extra)
+                except (ValueError, serial.SerialException, OSError):
+                    if attempt == 2:
+                        raise
+
+        info = ask(parse_edge_info, edge_payload(EDGE_INFO))
+        yield None
+        slots = []
+        for index in range(info["slots_done"]):
+            slot = ask(parse_edge_header, edge_payload(EDGE_HEADER, index))
+            slot["rows"] = []
+            yield None
+            first = 0
+            while first < info["rows_per_slot"]:
+                count = min(EDGE_READ_MAX, info["rows_per_slot"] - first)
+                slot["rows"] += ask(
+                    parse_edge_rows, edge_payload(EDGE_ROWS, index, first, count), count, info["speed_rate_hz"])
+                first += count
+                yield None
+            slots.append(slot)
+        yield {"info": info, "slots": slots}
+
+    def _edge_step(self):
+        if self._edge_job is None or self._speed_pending():
+            return
+        try:
+            done = next(self._edge_job)
+        except (ValueError, serial.SerialException, OSError) as exc:
+            done = {"error": str(exc)}
+        if done is not None:
+            self._edge_job = None
+            self._emit("edge_log", done)
+
     def _poll(self):
         # If a speed edge arrived as we entered poll, bail — main loop will TX it.
         if self._speed_pending():
             return
         try:
-            payload = self._transact(get_payload(POLL_REGS))
+            payload = self._transact(get_payload(POLL_REGS_TIME if self._edge_ok else POLL_REGS))
             sample = parse_poll(payload)
         except (ValueError, serial.SerialException, OSError) as exc:
             self._emit("status", str(exc))
@@ -800,6 +1112,9 @@ class BoardLink:
                 self._drive(DRIVE_READ)
             except (ValueError, serial.SerialException, OSError):
                 self._drive_ok = False
+        if self._speed_pending():
+            return
+        self._poll_fault()
         if self._speed_pending():
             return
         if self._mode_watch and time.monotonic() >= self._mode_watch:

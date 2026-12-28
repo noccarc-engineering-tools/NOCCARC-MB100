@@ -178,6 +178,19 @@ ST_TRANSITION = {
     8: "stopping",
     9: "re-init",
 }
+# The Macawi driver (Panoramix) runs FOC only. It has no mode command.
+MACAWI_MODE_LABELS = ("FOC",)
+# Panoramix V6 section 6.10, request 'C': 'U' takes the speed from UART
+# commands, 'A' from its analog input. The driver powers up in 'A'.
+MACAWI_SOURCE_LABELS = ("UART (Python)", "DAC in (0-5 V)")
+MACAWI_SOURCE_CODE = {"UART (Python)": "U", "DAC in (0-5 V)": "A"}
+MACAWI_SOURCE_NAME = {"U": "UART (Python)", "A": "DAC in (0-5 V)"}
+# Section 7.1: 0 to 5 V DC is 0 to about 100,000 rpm.
+MACAWI_ANALOG_V = 5.0
+MACAWI_ANALOG_RPM = 100000.0
+# Section 6.4: the driver stops the motor after 500 ms without a request. A
+# lost echo is sent again after 200 ms, so 200 ms here stays inside that.
+MACAWI_KEEP_MS = 200
 ST_SOURCE_LABELS = ("Python", "PWM input", "Test duty")
 ST_SOURCE_CODE = {"Python": 0, "PWM input": 1, "Test duty": 2}
 
@@ -299,6 +312,18 @@ def crc8_c2(data):
 def panoramix_frame(payload):
     crc = crc8_c2(payload)
     return bytes(payload) + ("%02X" % crc).encode("ascii") + bytes([MACAWI_ETB])
+
+
+def macawi_source_payload(code):
+    """Request 'C': one mode byte, 'U' for UART or 'A' for the analog input."""
+    if code not in MACAWI_SOURCE_NAME:
+        raise ValueError("Macawi input is U or A")
+    return b"C" + code.encode("ascii")
+
+
+def macawi_input_volts(rpm):
+    """Voltage on the analog speed input that asks for this rpm."""
+    return max(0.0, min(MACAWI_ANALOG_V, float(rpm) * MACAWI_ANALOG_V / MACAWI_ANALOG_RPM))
 
 
 def hex_signed(raw, bits):
@@ -1906,6 +1931,11 @@ class DriveLink:
         self.st_history = []
         self.snap_logging = False
         self.snap_rows = []
+        # Folder and row count of a saved log that still waits for the edge log.
+        self.snap_edge_wait = None
+        self.st_board_info = None
+        # Firmware 1.140 and later: fault word, counters, first and last fault.
+        self.st_fault_record = None
         self.st_avg = {}
         self.st_run = None
         self.st_sent_speed = None
@@ -1921,7 +1951,15 @@ class DriveLink:
         self.st_ramp_rpm = tk.StringVar(value="20000")
         self.st_ramp_ms = tk.StringVar(value="2000")
         self.st_source = tk.StringVar(value="Python")
+        # Speed source the board last reported. None until the first drive reply.
+        self.st_board_source = None
         self.st_test_duty = tk.StringVar(value="10.0")
+        self.macawi_source = tk.StringVar(value=MACAWI_SOURCE_LABELS[0])
+        # Input the Macawi driver last reported, "U" or "A". None before its reply.
+        self.macawi_active = None
+        # The driver has accepted our status tags. It loses them in a restart.
+        self.macawi_tags_ok = False
+        self._ti_mode = None
         self.st_offset = tk.StringVar(value="0")
 
         parent.configure(bg="#f4f4f5")
@@ -2044,6 +2082,8 @@ class DriveLink:
 
         self.st_panel = tk.Frame(parent, bg="#f8fafc")
         self._build_st_panel(self.st_panel)
+        self.macawi_panel = tk.Frame(parent, bg="#f8fafc")
+        self._build_macawi_panel(self.macawi_panel)
         self.plot = tk.Canvas(parent, bg="white", highlightthickness=0)
         self.plot.pack(fill=tk.BOTH, expand=True)
         self.protocol.trace_add("write", self._on_protocol)
@@ -2130,8 +2170,90 @@ class DriveLink:
         self.st_drive_lbl = tk.Label(drive, text="—", bg="#f8fafc", fg="#111827", font=("Consolas", 9), anchor="w")
         self.st_drive_lbl.pack(side=tk.LEFT, padx=(8, 0))
 
+    def _build_macawi_panel(self, panel):
+        tk.Label(panel, text="Speed from", bg="#f8fafc", fg="#475569",
+                 font=("Segoe UI", 8)).pack(side=tk.LEFT, padx=(8, 0))
+        tk.OptionMenu(panel, self.macawi_source, *MACAWI_SOURCE_LABELS,
+                      command=self._macawi_set_source).pack(side=tk.LEFT, padx=2)
+        self.macawi_lbl = tk.Label(panel, text="", bg="#f8fafc", fg="#111827",
+                                   font=("Segoe UI", 9), anchor="w")
+        self.macawi_lbl.pack(side=tk.LEFT, padx=(8, 0))
+        self._show_macawi_source()
+
+    def _show_macawi_source(self, note=""):
+        """What the driver itself reported, not only what was picked here."""
+        if self.macawi_active is None:
+            text = "Driver input: not reported yet"
+        else:
+            text = "Driver input: %s" % MACAWI_SOURCE_NAME[self.macawi_active]
+        if self.macawi_active == "A":
+            text += "    5 V = 100,000 rpm. The rpm box is not used."
+        if note:
+            text += "    " + note
+        self.macawi_lbl.configure(text=text)
+
+    def _macawi_analog(self):
+        return MACAWI_SOURCE_CODE.get(self.macawi_source.get()) == "A"
+
+    def _macawi_set_source(self, _value=None):
+        code = MACAWI_SOURCE_CODE.get(self.macawi_source.get(), "U")
+        if not self.connected or self.link_kind != "Macawi":
+            self._show_macawi_source("Connect to apply")
+            return
+        self._macawi_request_source(code)
+
+    def _macawi_request_source(self, code):
+        # A speed or an older input choice still in the queue must not follow this one.
+        self.req_queue = [item for item in self.req_queue
+                          if (item[0][0] & 0x7F) not in (ord("C"), ord("R"), ord("Z"))]
+        self._macawi_enqueue(macawi_source_payload(code))
+        if code == "U" and self.macawi_active == "A":
+            # The driver may still hold the last UART speed. Start from 0 rpm.
+            self._macawi_enqueue(b"R000000")
+
+    def _macawi_restarted(self):
+        """The driver powered up again: analog input, no tags. Set it up as before, at 0 rpm."""
+        self.macawi_tags_ok = False
+        self.macawi_active = "A"
+        self._log("driver restarted")
+        self._macawi_request_source(MACAWI_SOURCE_CODE.get(self.macawi_source.get(), "U"))
+        self._macawi_enqueue(b"S000A#!>=")
+        self._show_macawi_source("Driver restarted")
+
+    def _macawi_source_reply(self, code):
+        """The driver is on this input now."""
+        self.macawi_active = code
+        self.uart_mode = code == "U"
+        self.link_note = "input %s" % MACAWI_SOURCE_NAME[code]
+        if self.uart_mode:
+            self.macawi_run = True
+        else:
+            self.macawi_run = False
+            if self.keep_job is not None:
+                self.root.after_cancel(self.keep_job)
+                self.keep_job = None
+            # No command from here any more, so no command line and no timing.
+            self.resp_cmd = None
+            self.resp_ms = None
+            self.resp_delta = None
+            self.resp_wait = False
+            self.resp_lbl.configure(text="Response  \u2014", fg="#111827")
+        if not any((item[0][0] & 0x7F) == ord("C") for item in self.req_queue):
+            self.macawi_source.set(MACAWI_SOURCE_NAME[code])
+        self._show_macawi_source()
+
     def _refresh_mode_menu(self):
-        labels = ST_MODE_LABELS if self.protocol.get() == "ST Hall FOC" else DRIVE_MODE_LABELS
+        driver = self.protocol.get()
+        if driver == "ST Hall FOC":
+            labels = ST_MODE_LABELS
+        elif driver == "Macawi":
+            labels = MACAWI_MODE_LABELS
+            if self.drive_mode.get() in DRIVE_MODE_LABELS:
+                self._ti_mode = self.drive_mode.get()
+        else:
+            labels = DRIVE_MODE_LABELS
+            if self.drive_mode.get() in MACAWI_MODE_LABELS and self._ti_mode:
+                self.drive_mode.set(self._ti_mode)
         menu = self.mode_menu["menu"]
         menu.delete(0, "end")
         for label in labels:
@@ -2152,6 +2274,10 @@ class DriveLink:
             self.st_panel.pack(fill=tk.X, before=self.plot)
         else:
             self.st_panel.pack_forget()
+        if self.protocol.get() == "Macawi":
+            self.macawi_panel.pack(fill=tk.X, before=self.plot)
+        else:
+            self.macawi_panel.pack_forget()
         if not self.connected:
             return
         if show and self.link_kind != "ST":
@@ -2202,8 +2328,19 @@ class DriveLink:
             return
         self.st_sent_ramp = rpm
         self.st_sent_ramp_ms = duration
+        self._st_use_python()
         self.st_board.send(("ramp", rpm, duration))
         self._arm_response(rpm)
+
+    def _show_fault_record(self, record):
+        """Name a new fault once in the status bar. The snapshot saves the whole record."""
+        before = self.st_fault_record
+        self.st_fault_record = record
+        keys = ("latched", "active", "events")
+        if before is None or any(before[k] != record[k] for k in keys):
+            text = self._ensure_st()[0].fault_summary(record)
+            if text:
+                self.status_lbl.configure(text=text)
 
     def _st_fault(self):
         if not self.connected or self.link_kind != "ST" or self.st_board is None:
@@ -2256,7 +2393,19 @@ class DriveLink:
         self.st_board.send(("offset", offset))
         self.status_lbl.configure(text="Six-step offset %d sent" % offset)
 
+    def _st_use_python(self):
+        """Put the board on the Python source before a speed goes out.
+
+        The board starts on PWM input after every reset and then stops a motor
+        that Python starts. True when the source had to be sent.
+        """
+        if self.st_source.get() != "Python" or self.st_board_source == 0:
+            return False
+        self.st_board.send(("source", ST_SOURCE_CODE["Python"]))
+        return True
+
     def _show_st_drive(self, report):
+        self.st_board_source = report["source"]
         text = "%s %.1f%%→%d rpm%s | 6-step %s, duty %.1f%%%s, Hall %d step %d, limit %d" % (
             report["source_name"],
             report["si_duty_pct"],
@@ -2348,7 +2497,10 @@ class DriveLink:
             self.link_note = "connected"
             self.status_lbl.configure(text="Macawi  connected")
             self._send(bytes([MACAWI_ETB]))
-            self._macawi_enqueue(b"CU")
+            self.macawi_active = None
+            self.macawi_tags_ok = False
+            self._show_macawi_source()
+            self._macawi_set_source()
             self._macawi_enqueue(b"S000A#!>=")
         elif self._tis310():
             self.status_lbl.configure(text="TIS 310  230400  " + name)
@@ -2378,6 +2530,7 @@ class DriveLink:
         self.flag_points.clear()
         self.origin = time.monotonic()
         self.st_board = link_mod.BoardLink()
+        self.st_board_source = None
         self.connected = True
         self.link_kind = "ST"
         self.st_motor_running = False
@@ -2421,6 +2574,13 @@ class DriveLink:
                     self._show_st_mode(payload)
                 elif kind == "drive":
                     self._show_st_drive(payload)
+                elif kind == "board_info":
+                    self.st_board_info = payload
+                    self.st_fault_record = None
+                elif kind == "fault_record":
+                    self._show_fault_record(payload)
+                elif kind == "edge_log":
+                    self._finish_capture(payload)
                 elif kind == "armed":
                     # Board accepted speed/run — further Studio steps use SPEED (no START).
                     if isinstance(payload, dict) and payload.get("kind") in ("speed", "ramp"):
@@ -2475,7 +2635,7 @@ class DriveLink:
         meas = self._st_meas_rpm()
         # Re-start only from a stalled shaft when commanding UP.
         # Do NOT inject RUN on a fall to rpm_min (that added fall delay / re-START).
-        need_run = not self.st_motor_running
+        need_run = self._st_use_python() or not self.st_motor_running
         if (
             self.st_motor_running
             and meas is not None
@@ -2829,7 +2989,10 @@ class DriveLink:
             self.st_board.send(("mode", code))
             self.status_lbl.configure(text="Mode request %d sent" % code)
             return
-        if self._macawi() or self._tis310():
+        if self._macawi():
+            self.status_lbl.configure(text="Macawi runs FOC only")
+            return
+        if self._tis310():
             self.status_lbl.configure(text="Mode is TI MCU only")
             return
         if not self.connected:
@@ -2885,12 +3048,14 @@ class DriveLink:
             pass
         self.connect_btn.configure(text="Connect")
         self.uart_mode = False
+        self.macawi_active = None
+        self._show_macawi_source()
         self.status_lbl.configure(text="Not connected")
 
     def _start(self):
         try:
             rpm = int(float(self.speed_var.get()))
-        except ValueError:
+        except (ValueError, OverflowError):
             self.status_lbl.configure(text="Speed is not a number")
             return
         if self._st():
@@ -2977,6 +3142,10 @@ class DriveLink:
             if not self.connected:
                 self.status_lbl.configure(text="Connect the COM port first")
                 return
+            if self._macawi_analog():
+                # R and Z are refused on the analog input. Take the speed back first.
+                self.macawi_source.set(MACAWI_SOURCE_LABELS[0])
+                self._macawi_request_source("U")
             self._send_rpm(0)
             return
         if self._tis310():
@@ -2993,6 +3162,9 @@ class DriveLink:
             self._arm_response(0)
 
     def _send_rpm(self, rpm):
+        if self._macawi_analog():
+            self._show_macawi_source("%d rpm needs %.2f V on the input." % (rpm, macawi_input_volts(rpm)))
+            return
         self._macawi_enqueue(b"R" + ("%06X" % int(rpm)).encode("ascii"), rpm)
 
     def _set_status(self, text):
@@ -3056,6 +3228,8 @@ class DriveLink:
         if head in (ord("C"), ord("Z")):
             self.req_queue.insert(0, item)
         elif head == ord("R"):
+            # Only the newest speed counts. An older one behind it would win.
+            self.req_queue = [old for old in self.req_queue if (old[0][0] & 0x7F) != head]
             index = 0
             while index < len(self.req_queue) and (self.req_queue[index][0][0] & 0x7F) in (ord("C"), ord("Z")):
                 index += 1
@@ -3130,6 +3304,12 @@ class DriveLink:
         tries = self.req_tries
         self.req_wait_id = None
         self.req_payload = None
+        newer = any((item[0][0] & 0x7F) == (payload[0] & 0x7F) for item in self.req_queue)
+        if newer and (payload[0] & 0x7F) in (ord("C"), ord("R")):
+            # A newer speed or input choice is waiting. Do not repeat the old one.
+            self.req_tries = 0
+            self._macawi_schedule()
+            return
         if tries < 2:
             retry = bytes([payload[0] | 0x80]) + payload[1:]
             self.req_tries = tries + 1
@@ -3141,6 +3321,11 @@ class DriveLink:
         self.link_note = "no reply %s" % letter
         self._log("no reply " + letter)
         self._set_status("Macawi  no " + letter)
+        if letter == "C" and not any((item[0][0] & 0x7F) == ord("C") for item in self.req_queue):
+            # The change did not happen. Show the input the driver last reported.
+            if self.macawi_active is not None:
+                self.macawi_source.set(MACAWI_SOURCE_NAME[self.macawi_active])
+            self._show_macawi_source("No reply to the input change")
         self._macawi_schedule()
 
     def _macawi_response(self, payload):
@@ -3161,12 +3346,11 @@ class DriveLink:
             self.link_note = "link"
         elif letter == "c" and len(payload) >= 4 and code == 0:
             mode = chr(payload[3])
-            self.uart_mode = mode == "U"
-            self.link_note = "mode %s" % mode
-            if self.uart_mode:
-                self.macawi_run = True
-                self.req_queue.insert(0, (b"ZA", None))
-                self._keep_alive()
+            if mode in MACAWI_SOURCE_NAME:
+                self._macawi_source_reply(mode)
+                if self.uart_mode:
+                    self.req_queue.insert(0, (b"ZA", None))
+                    self._keep_alive()
         elif letter == "z" and len(payload) >= 4 and code == 0:
             self.link_note = "state %s" % chr(payload[3])
         elif letter == "t" and len(payload) >= 8 and payload[1:2] == b"=":
@@ -3183,9 +3367,19 @@ class DriveLink:
                 self._refresh()
         elif letter == "s" and code == 0:
             self.link_note = "status ok"
+            self.macawi_tags_ok = True
         elif letter == "r" and code == 0:
             self.link_note = "rpm ok"
         elif code not in (None, 0):
+            mode = chr(payload[3]) if letter == "c" and len(payload) >= 4 else ""
+            if mode in MACAWI_SOURCE_NAME:
+                # Section 6.10.2: on an error the driver names the input it chose.
+                self._macawi_source_reply(mode)
+                if self.uart_mode:
+                    self._keep_alive()
+            elif letter in ("r", "z") and code == 0x01:
+                # EPERM: the driver is not on UART, for example after a power cycle.
+                self._macawi_source_reply("A")
             self.link_note = "%s %s" % (letter, MACAWI_ERR.get(code, "%02X" % code))
             self._set_status("Macawi  " + self.link_note)
         if letter != "e":
@@ -3196,7 +3390,7 @@ class DriveLink:
     def _keep_alive(self):
         if self.keep_job is not None:
             self.root.after_cancel(self.keep_job)
-        self.keep_job = self.root.after(400, self._keep_tick)
+        self.keep_job = self.root.after(MACAWI_KEEP_MS, self._keep_tick)
 
     def _keep_tick(self):
         self.keep_job = None
@@ -3207,7 +3401,7 @@ class DriveLink:
         user_waiting = any((item[0][0] & 0x7F) != ord("E") for item in self.req_queue)
         if not echo_waiting and not user_waiting:
             self._macawi_enqueue(b"E")
-        self.keep_job = self.root.after(400, self._keep_tick)
+        self.keep_job = self.root.after(MACAWI_KEEP_MS, self._keep_tick)
 
     def _host_ms(self):
         if self.origin is None:
@@ -3581,6 +3775,8 @@ class DriveLink:
             except ValueError:
                 speed_here = False
                 self._log("RX  bad speed tag")
+        elif self.macawi_tags_ok and "$" in tags:
+            self._macawi_restarted()
         else:
             self._ensure_speed_tag()
         if "!" in tags:
@@ -4140,6 +4336,9 @@ class DriveLink:
         return dest
 
     def _capture(self):
+        if self.snap_edge_wait is not None:
+            self.status_lbl.configure(text="Still reading the edge log")
+            return
         dest = self.snap_dir if self.snap_dir and os.path.isdir(self.snap_dir) else None
         if dest is None:
             dest = self._choose_folder()
@@ -4148,6 +4347,8 @@ class DriveLink:
         if not self.snap_logging:
             self.snap_rows = []
             self.snap_logging = True
+            if self.st_board is not None:
+                self.st_board.send(("edge_clear",))
             self.snap_btn.configure(text="Logging", bg="#fde68a")
             self.status_lbl.configure(text="Logging. Click Snapshot again to save.")
             return
@@ -4162,8 +4363,48 @@ class DriveLink:
         if folder is None:
             self.status_lbl.configure(text="Snapshot could not see the window")
             return
-        self.status_lbl.configure(text="Log saved, %d rows" % len(rows))
-        messagebox.showinfo("Snapshot", "Log saved.\n%d rows\n%s" % (len(rows), folder))
+        token = object()
+        self.snap_edge_wait = (folder, len(rows), token)
+        if self.st_board is None or not self.connected:
+            self._finish_capture({"error": "board not connected"})
+            return
+        self.status_lbl.configure(text="Log saved. Reading the edge log")
+        self.st_board.send(("edge_read",))
+        self.root.after(8000, lambda: self._edge_timeout(token))
+
+    def _edge_timeout(self, token):
+        if self.snap_edge_wait is not None and self.snap_edge_wait[2] is token:
+            self._finish_capture({"error": "no edge log within 8 s"})
+
+    def _finish_capture(self, log):
+        """Add the edge log to the folder that _write_snapshot already saved."""
+        if self.snap_edge_wait is None:
+            return
+        folder, count, _token = self.snap_edge_wait
+        self.snap_edge_wait = None
+        note = log.get("error")
+        try:
+            path = os.path.join(folder, "snapshot_metadata.json")
+            with open(path, "r", encoding="utf-8") as handle:
+                meta = json.load(handle)
+            if note is None:
+                meta["edge_log"] = dict(log["info"], captures=[
+                    {k: v for k, v in slot.items() if k != "rows"} for slot in log["slots"]])
+                link = self._ensure_st()[0]
+                with open(os.path.join(folder, "hall_edge_log.csv"), "w", encoding="utf-8") as handle:
+                    for line in link.edge_csv_lines(log):
+                        handle.write(line + "\n")
+                note = "%d edge captures, %d speed jumps, firmware %s" % (
+                    len(log["slots"]), log["info"]["speed_jumps"], log["info"]["firmware_version"])
+            else:
+                meta["edge_log"] = {"error": note}
+                note = "Edge log: " + note
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(meta, handle, indent=2)
+        except (OSError, ValueError, KeyError, ImportError) as exc:
+            note = "Edge log not saved: %s" % exc
+        self.status_lbl.configure(text="Log saved, %d rows" % count)
+        messagebox.showinfo("Snapshot", "Log saved.\n%d rows\n%s\n%s" % (count, note, folder))
 
     def _write_snapshot(self, dest, log_rows=None):
         self._draw()
@@ -4202,17 +4443,21 @@ class DriveLink:
                     "fall_chart_mv,fall_bemf_mv,fall_floor_mv,fall_ceil_mv,fall_vbus_mv,"
                     "fall_duty,fall_p_mv,fall_i_out_mv,"
                     "fall_want_rev,fall_at_short,fall_sync,fall_rise,fall_pair,"
-                    "fall_blank,fall_hall,fall_step\n"
+                    "fall_blank,fall_hall,fall_step,"
+                    "speed_ref_rpm,mcu_ms,mc_state\n"
                 )
                 for sample in (log_rows if log_rows is not None else self.st_history):
                     if log_rows is None and t0 is not None and not (t0 <= sample["time_ms"] <= t1):
                         continue
                     handle.write(
-                        "%.3f,%d,%.6f,%.6f,%.6f,%.6f,%.6f,\"%s\",%s\n" % (
+                        "%.3f,%d,%.6f,%.6f,%.6f,%.6f,%.6f,\"%s\",%s,%s\n" % (
                             sample["time_ms"], sample["rpm"], sample["id"], sample["iq"],
                             sample["ia"], sample["ib"], sample["ic"],
                             sample.get("fault", "").replace('"', '""'),
                             _fall_csv(sample),
+                            ",".join(
+                                "" if sample.get(key) is None else str(int(sample[key]))
+                                for key in ("speed_ref", "mcu_ms", "mc_state")),
                         )
                     )
             else:
@@ -4249,10 +4494,14 @@ class DriveLink:
             "frozen": self.frozen,
             "port": self.port_var.get() or None,
             "driver": self.protocol.get(),
+            "firmware_version": (self.st_board_info or {}).get("firmware_version"),
+            "firmware_build": (self.st_board_info or {}).get("firmware_build"),
+            "fault_record": self.st_fault_record,
             "driving_mode": self.drive_mode.get(),
             "graph": self.graph_var.get(),
             "y_unit": "A" if self._is_amp_graph() else "rpm",
-            "driving_mode_code": self._mode_code(),
+            "driving_mode_code": None if self._macawi() else self._mode_code(),
+            "speed_source": MACAWI_SOURCE_NAME.get(self.macawi_active) if self._macawi() else None,
             "monitor_300ms": self._st_monitor_block(),
             "performance": None if self.st_run is None else self.st_run.current(time.monotonic()),
             "setpoints": {
@@ -4620,6 +4869,10 @@ def _check_frames():
     assert old["response_ms"] is None and old["reached"] is None
     assert panoramix_frame(b"T!") == bytes.fromhex("5421373517")
     assert panoramix_frame(b"R007530").startswith(b"R007530")
+    assert panoramix_check(panoramix_frame(macawi_source_payload("U"))[:-1]) == b"CU"
+    assert panoramix_check(panoramix_frame(macawi_source_payload("A"))[:-1]) == b"CA"
+    assert macawi_input_volts(0) == 0.0 and macawi_input_volts(150000) == 5.0
+    assert abs(macawi_input_volts(30000) - 1.5) < 1e-9
     status = parse_panoramix_status(b"$A!12=00E652>03E8<1770")
     assert hex_signed(status["="], 24) == 58962
     assert hex_signed(status["!"], 8) + 50 == 68

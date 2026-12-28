@@ -1,0 +1,94 @@
+# Test and build both one-click installers.
+# Push to main: build, then replace the installer on each GitHub release.
+# Any other branch, or a pull request: build and test only, nothing is published.
+name: Installers
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: installers-${{ github.ref }}
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PUBLISH: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Tests
+        shell: pwsh
+        run: |
+          python -m pip install -q -r requirements.txt
+          if ($LASTEXITCODE) { exit 1 }
+          python -m unittest discover -s tests -v
+          if ($LASTEXITCODE) { exit 1 }
+      - name: Build the app
+        shell: powershell
+        run: powershell -ExecutionPolicy Bypass -File scripts/build_windows.ps1
+      - name: Start the built app once
+        shell: pwsh
+        run: |
+          $app = (Get-Content scripts/last_dist.txt -Raw).Trim()
+          $p = Start-Process "$app/NOCCARC-MB100.exe" "--self-test","--ui" -PassThru
+          if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "The built app did not close" }
+          if ($p.ExitCode) { throw "The built app failed, exit $($p.ExitCode)" }
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          $extra = if ($env:PUBLISH -eq "true") { @() } else { @("-SkipPublish") }
+          powershell -ExecutionPolicy Bypass -File scripts/make_setup_windows.ps1 @extra *>&1 | Tee-Object setup.log
+          if (-not (Test-Path scripts/NOCCARC-MB100-Setup.exe)) { throw "No installer" }
+          if ($env:PUBLISH -eq "true" -and -not (Select-String -Quiet "^Published\." setup.log)) { throw "Not published" }
+
+  linux:
+    runs-on: ubuntu-latest
+    # Built on the oldest supported system, so it also runs on newer ones.
+    container: ubuntu:22.04
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PUBLISH: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+      DEBIAN_FRONTEND: noninteractive
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: System packages
+        run: |
+          apt-get update -q
+          apt-get install -y -q build-essential python3-venv python3-tk git curl ca-certificates xvfb binutils libusb-1.0-0
+          curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /usr/share/keyrings/githubcli.gpg
+          echo "deb [arch=amd64 signed-by=/usr/share/keyrings/githubcli.gpg] https://cli.github.com/packages stable main" > /etc/apt/sources.list.d/github-cli.list
+          apt-get update -q
+          apt-get install -y -q gh
+      - uses: actions/checkout@v4
+      - name: Build the app
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          bash scripts/build_linux.sh
+      - name: Tests
+        run: xvfb-run -a "$HOME/.cache/noccarc-build-venv/bin/python" -m unittest discover -s tests -v
+      - name: Start the built app once
+        run: xvfb-run -a timeout 120 "$(cat scripts/last_dist.txt)/NOCCARC-MB100" --self-test --ui
+      - name: Build the installer
+        run: |
+          set -o pipefail
+          extra=(); [[ "$PUBLISH" == "true" ]] || extra=(--skip-publish)
+          bash scripts/make_setup_linux.sh "${extra[@]}" 2>&1 | tee /tmp/setup.log
+          test -s scripts/NOCCARC-MB100-Setup.run
+          if [[ "$PUBLISH" == "true" ]]; then grep -q '^Published\.' /tmp/setup.log; fi
+      - name: Install once
+        run: |
+          printf 'Y\n' | bash scripts/NOCCARC-MB100-Setup.run --in-terminal
+          xvfb-run -a timeout 120 "$HOME/.local/share/noccarc/NOCCARC-MB100/NOCCARC-MB100" --self-test --ui

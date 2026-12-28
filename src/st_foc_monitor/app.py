@@ -153,6 +153,7 @@ class MonitorApp:
         self.step = metrics.StepResponse()
         self.run = metrics.Performance()
         self.last_raw_rpm = None
+        self.fault_seen = None
         self.last_gap_s = None
         self.last_fault = "—"
         self.prev_t = None
@@ -380,6 +381,17 @@ class MonitorApp:
                     self.sent_ramp_ms = payload["duration_ms"]
             elif kind == "sample":
                 self._take_sample(payload)
+            elif kind == "fault_record":
+                self._show_fault_record(payload)
+
+    def _show_fault_record(self, record):
+        """Name a new fault once. The next status message may replace it."""
+        key = (record["latched"], record["active"], record["events"])
+        if key != self.fault_seen:
+            self.fault_seen = key
+            text = link.fault_summary(record)
+            if text:
+                self.link_lbl.configure(text=text)
 
     def _take_sample(self, sample):
         t = sample["t"]

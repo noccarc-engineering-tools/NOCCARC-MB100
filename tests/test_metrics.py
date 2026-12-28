@@ -144,8 +144,145 @@ class HeaderTests(unittest.TestCase):
         self.assertEqual(whole["fall_blank"], 2)
         self.assertEqual(whole["fall_hall"], 5)
         self.assertEqual(whole["fall_step"], 3)
+        self.assertIsNone(whole["mcu_ms"])
+        timed = link.parse_poll(body + bytes([6]) + full + struct.pack("<I", 123456) + bytes([0]))
+        self.assertEqual(timed["mcu_ms"], 123456)
+        self.assertEqual(timed["mc_state"], 6)
+        self.assertEqual({k: v for k, v in timed.items() if k not in ("mcu_ms", "mc_state")},
+                         {k: v for k, v in whole.items() if k not in ("mcu_ms", "mc_state")})
         self.assertEqual(link.fault_text(0x0020), "latched Speed feedback")
         self.assertEqual(link.fault_text(0), "none")
+
+
+class _FakeEdgeBoard(link.BoardLink):
+    """Answers user command 2 like firmware 1.134, or refuses it like an older image."""
+
+    def __init__(self, has_log=True, slots=2):
+        super().__init__()
+        self.has_log = has_log
+        self.slots = slots
+        self.asked = []
+
+    def _transact(self, payload):
+        self.asked.append(payload)
+        if payload[:2] != link.command_payload(link.EDGE):
+            return bytes([0])
+        if not self.has_log:
+            return bytes([0x0D])
+        cmd = payload[2]
+        if cmd == link.EDGE_INFO:
+            return (struct.pack("<BBHI7IHHBBBB", 1, 1, 134, 5000, 9, 0, 0, 0, 0, 170, 3, 2, 30000,
+                                self.slots, 5, 64, 39)
+                    + b"Dec 23 2026 15:44:05" + struct.pack("<H", 146) + bytes([0]))
+        if cmd == link.EDGE_HEADER:
+            return struct.pack("<IhhBB", 4000, 13333, 2912, 1, payload[3]) + bytes([0])
+        if cmd == link.EDGE_ROWS:
+            first, count = payload[4], payload[5]
+            return b"".join(
+                struct.pack("<IhhhhBBBB", 21250, 2912, 0, 0, 0, 5, 5, 5, 0x10 if first + i == 39 else 0)
+                for i in range(count)) + bytes([0])
+        return bytes([0])
+
+    def drain(self, kind):
+        found = []
+        while not self.events.empty():
+            name, payload = self.events.get()
+            if name == kind:
+                found.append(payload)
+        return found
+
+
+class EdgeLogTests(unittest.TestCase):
+    def test_log_is_read_one_request_per_step(self):
+        board = _FakeEdgeBoard()
+        board._probe_edge()
+        self.assertEqual(board.drain("board_info")[0]["firmware_version"], "1.134")
+        board._handle_command(("edge_read",))
+        for _step in range(40):
+            before = len(board.asked)
+            board._edge_step()
+            self.assertLessEqual(len(board.asked) - before, 1)
+        log = board.drain("edge_log")[0]
+        self.assertEqual([len(slot["rows"]) for slot in log["slots"]], [64, 64])
+        self.assertAlmostEqual(log["slots"][0]["rows"][0]["sector_rpm"], 80000, delta=1)
+        lines = list(link.edge_csv_lines(log))
+        self.assertEqual(len(lines), 129)
+        self.assertEqual({line.count(",") for line in lines}, {lines[0].count(",")})
+        self.assertIn(",0,0.00,", lines[40])
+
+    def test_speed_command_goes_before_the_log(self):
+        board = _FakeEdgeBoard()
+        board._probe_edge()
+        board._handle_command(("edge_read",))
+        board.send(("speed", 1000))
+        count = len(board.asked)
+        board._edge_step()
+        self.assertEqual(len(board.asked), count)
+
+    def test_older_firmware_reports_no_log(self):
+        board = _FakeEdgeBoard(has_log=False)
+        board._probe_edge()
+        self.assertEqual(board.drain("board_info"), [None])
+        board._handle_command(("edge_read",))
+        self.assertIn("error", board.drain("edge_log")[0])
+
+
+class _FakeFaultBoard(_FakeEdgeBoard):
+    """Answers user command 3 like firmware 1.140."""
+
+    LAST = struct.pack("<IH4hHh4B", 9000, 0x0008, 13333, 13333, 993, -199, 22999, 41, 2, 5, 1, 6)
+
+    def __init__(self, known=True, latched=0x0008, active=0):
+        super().__init__()
+        self.known = known
+        self.latched = latched
+        self.active = active
+
+    def _transact(self, payload):
+        if payload[:2] != link.command_payload(link.FAULT):
+            return super()._transact(payload)
+        self.asked.append(payload)
+        if not self.known:
+            return bytes([0x0D])
+        if payload[2] == link.FAULT_CLEAR:
+            self.latched = self.active
+            return bytes([0])
+        return (struct.pack("<BB8HI", 1, 7, self.latched, self.active, 1, 1, 18, 25, 34752, 32767, 2)
+                + self.LAST + self.LAST + bytes([0]))
+
+
+class FaultRecordTests(unittest.TestCase):
+    def test_record_is_read_and_named(self):
+        board = _FakeFaultBoard()
+        board._probe_fault()
+        record = board.drain("fault_record")[0]
+        self.assertEqual(record["latched_names"], ["30 A trip"])
+        self.assertEqual(record["active_names"], [])
+        self.assertAlmostEqual(record["trip_a"], 30.0, delta=0.1)
+        self.assertEqual(record["last"]["hall_rpm"], 79998)
+        self.assertAlmostEqual(record["last"]["iq_a"], 5.0, delta=0.05)
+        self.assertEqual(record["last"]["mode"], "Hall FOC")
+        self.assertTrue(record["line_healthy"] and record["driver_ok"])
+        self.assertEqual(link.fault_summary(record), "Fault logged: 30 A trip  (1 stop, back in 18 ms)")
+
+    def test_clear_goes_to_both_commands(self):
+        board = _FakeFaultBoard()
+        board._probe_fault()
+        board._handle_command(("fault",))
+        self.assertIn(link.command_payload(link.FAULT_ACK), board.asked)
+        self.assertEqual(board.latched, 0)
+        board.drain("fault_record")
+        board._poll_fault()
+        self.assertEqual(link.fault_summary(board.drain("fault_record")[0]), "")
+
+    def test_older_firmware_is_asked_once(self):
+        board = _FakeFaultBoard(known=False)
+        board._probe_fault()
+        board._handle_command(("fault",))
+        board._poll_fault()
+        asked = [p for p in board.asked if p[:2] == link.command_payload(link.FAULT)]
+        self.assertEqual(len(asked), 1)
+        self.assertEqual(board.drain("fault_record"), [])
 
 
 class MetricTests(unittest.TestCase):

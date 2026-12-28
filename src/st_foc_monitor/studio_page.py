@@ -588,6 +588,8 @@ class StudioPage:
         self._auto_script_thr: Optional[threading.Thread] = None
         self._auto_script_stop = threading.Event()
         self._dl_peek_job = None
+        # True while a run has Drive Link values only because SWD is not connected.
+        self._skip_mcu = False
         self._shutting_down = False
         self._auto_wr_q: queue.Queue = queue.Queue(maxsize=64)
         self._auto_wr_thr: Optional[threading.Thread] = None
@@ -2925,9 +2927,35 @@ class StudioPage:
                     "", tk.END, iid="dlwkey:%s" % key, values=(display, unit, text),
                 )
 
+    def _refresh_drive_link_rows(self):
+        """Drive Link rows of the Variables window, also before Run and without SWD."""
+        changed = False
+        for watch in self.watches:
+            if watch.get("kind") != "drive_link":
+                continue
+            key = watch.get("drive_key")
+            shown = drive_link_share.get(key) if key else None
+            text = "—" if shown is None else "%.6g" % shown
+            if text == watch.get("last"):
+                continue
+            raw = drive_link_share.get_raw(key)
+            watch["last"] = text
+            watch["last_num"] = raw
+            watch["last_raw"] = raw
+            changed = True
+            if self.watch_tree.exists(watch["iid"]):
+                self.watch_tree.item(watch["iid"], values=self._watch_row_values(watch))
+        if changed:
+            self._update_dash_card_values()
+
     def _schedule_drive_link_peek(self):
         if self._shutting_down or not hasattr(self, "dl_tree"):
             return
+        try:
+            if hasattr(self, "watch_tree"):
+                self._refresh_drive_link_rows()
+        except Exception:
+            pass
         try:
             self.dl_status.set(drive_link_share.status_text())
             snap = drive_link_share.snapshot()
@@ -3034,11 +3062,13 @@ class StudioPage:
                 "Added %s as Write — use Write or Write automation (Drive Link must be connected)"
                 % display
             )
-        elif drive_link_share.is_fresh():
+        elif drive_link_share.is_fresh() and val is not None:
             self.status.set(
                 "Added %s from Drive Link mirror — press Run (Drive Link must stay connected)"
                 % display
             )
+        elif drive_link_share.is_fresh():
+            self.status.set("Added %s — the connected driver does not send this value" % display)
         else:
             self.status.set(
                 "Added %s — connect Drive Link so the mirror fills, then Run" % display
@@ -3595,9 +3625,14 @@ class StudioPage:
             self.status.set("Add at least one variable to the curve")
             return
         need_swd = self._has_mcu_watches()
+        self._skip_mcu = False
         if need_swd and not self.swd.connected:
-            self.status.set("Connect SWD first (MCU watches need SWD)")
-            return
+            if not (self._has_drive_link_watches() and drive_link_share.is_fresh(5.0)):
+                self.status.set("Connect SWD first (MCU watches need SWD)")
+                return
+            # Drive Link values need no SWD. The MCU rows stay as they are.
+            self._skip_mcu = True
+            need_swd = False
         if (
             self._has_drive_link_watches()
             and not need_swd
@@ -3644,8 +3679,13 @@ class StudioPage:
         else:
             ui_hz = self._ui_poll_hz()
             self.status.set(
-                "UI sampling %d Hz (cap; capture set %d)%s"
-                % (ui_hz, hz, " · write-auto active" if auto_on else "")
+                "UI sampling %d Hz (cap; capture set %d)%s%s"
+                % (
+                    ui_hz,
+                    hz,
+                    " · write-auto active" if auto_on else "",
+                    " · Drive Link only, MCU variables need SWD" if self._skip_mcu else "",
+                )
             )
             self._schedule_poll()
         self._update_status_chips()
@@ -4019,7 +4059,7 @@ class StudioPage:
         # Batch all MCU SWD reads under one lock (read16/32 when aligned).
         mcu_jobs = []
         for w in self.watches:
-            if w["kind"] != "mcu":
+            if w["kind"] != "mcu" or self._skip_mcu:
                 continue
             mcu_count += 1
             sym = w.get("symbol")
@@ -4085,11 +4125,8 @@ class StudioPage:
             raw_v = drive_link_share.get_raw(key) if key else None
             ma_v = drive_link_share.get(key) if key else None
             if raw_v is None:
-                if w.get("last_raw") is not None:
-                    raw_v = float(w["last_raw"])
-                    ma_v = None
-                else:
-                    continue
+                # Not sent by this driver. An old value must not look live.
+                continue
             raw_v = float(raw_v)
             if ma_v is None:
                 ma_v = self._monitor_ma_update(w, raw_v)

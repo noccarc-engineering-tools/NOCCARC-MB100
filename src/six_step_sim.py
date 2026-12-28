@@ -2238,6 +2238,10 @@ class DriveLink:
             self.resp_delta = None
             self.resp_wait = False
             self.resp_lbl.configure(text="Response  \u2014", fg="#111827")
+            try:
+                self._drive_link_share_mod().forget("speed_ref", "speed_wired")
+            except Exception:
+                pass
         if not any((item[0][0] & 0x7F) == ord("C") for item in self.req_queue):
             self.macawi_source.set(MACAWI_SOURCE_NAME[code])
         self._show_macawi_source()
@@ -2485,6 +2489,7 @@ class DriveLink:
             self.link_kind = "TIS310"
         else:
             self.link_kind = "TI"
+        self._reset_drive_share()
         self.connect_btn.configure(text="Disconnect")
         if self._macawi():
             self.uart_mode = False
@@ -2529,6 +2534,7 @@ class DriveLink:
         self.points.clear()
         self.flag_points.clear()
         self.origin = time.monotonic()
+        self._reset_drive_share()
         self.st_board = link_mod.BoardLink()
         self.st_board_source = None
         self.connected = True
@@ -2662,6 +2668,20 @@ class DriveLink:
             drive_link_share.publish(sample)
         except Exception:
             pass
+
+    def _reset_drive_share(self):
+        try:
+            self._drive_link_share_mod().reset()
+        except Exception:
+            pass
+
+    def _publish_uart_share(self, **fields):
+        """TI and Macawi values for Studio. A value the driver does not send is left out."""
+        sample = {"rpm": self.rpm, "temp": self.temp_c}
+        if self.resp_cmd is not None:
+            sample["speed_ref"] = self.resp_cmd
+        sample.update(fields)
+        self._publish_drive_share(sample)
 
     def _drive_link_share_mod(self):
         folder = _st_foc_monitor_dir()
@@ -3410,6 +3430,12 @@ class DriveLink:
 
     def _arm_response(self, rpm):
         self.resp_cmd = rpm
+        if not self._st():
+            # Called when the speed has gone out. ST reports it from its own link.
+            try:
+                self._drive_link_share_mod().note_wired(rpm)
+            except Exception:
+                pass
         now = self._host_ms()
         if self._st():
             self.time_ms = now
@@ -3671,6 +3697,7 @@ class DriveLink:
             self._show_new_cmd(parsed.get("new_command"), time_ms)
             self._note_mcu(time_ms, rpm, parsed["response_ms"], parsed["reached"])
             self._push_point(time_ms, rpm)
+            self._publish_uart_share()
             got = True
         if got:
             self._paint_new_cmd()
@@ -3713,6 +3740,7 @@ class DriveLink:
                 self.duty_310 = parsed["slow"]
             self._note_response(time_ms, rpm)
             self._push_point(time_ms, rpm)
+            self._publish_uart_share(faults=1 if self.fault_310 else 0)
             got = True
         if got:
             self._refresh()
@@ -3795,6 +3823,13 @@ class DriveLink:
         if speed_here:
             self._note_response(time_ms, self.rpm)
             self._push_point(time_ms, self.rpm)
+            fields = {"current": self.current_a}
+            if "#" in tags:
+                try:
+                    fields["faults"] = int(tags["#"].decode("ascii"), 16)
+                except ValueError:
+                    pass
+            self._publish_uart_share(**fields)
         now = time.monotonic()
         if now >= self.mon_next:
             self.mon_next = now + 0.25

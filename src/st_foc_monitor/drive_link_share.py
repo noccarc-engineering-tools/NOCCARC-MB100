@@ -28,6 +28,7 @@ MONITOR_FIELDS: Tuple[Tuple[str, str, str], ...] = (
     ("vbus", "dl.vbus", "V"),
     ("temp", "dl.temp", "C"),
     ("power", "dl.power", "W"),
+    ("current", "dl.current", "A"),  # Macawi: peak motor current of the last turn
     ("faults", "dl.faults", ""),
     ("fall_target_rpm", "dl.fall_target_rpm", "rpm"),
     ("fall_i_cmd_ma", "dl.fall_i_cmd_ma", "mA"),
@@ -147,6 +148,25 @@ def mark_disconnected() -> None:
         _connected_hint = False
         _pending.clear()
         _speed_edges.clear()
+
+
+def reset() -> None:
+    """A new driver connects: values of the last one must not stay on screen."""
+    global _t_host
+    with _lock:
+        _buffers.clear()
+        _avg.clear()
+        _raw.clear()
+        _t_host = 0.0
+
+
+def forget(*keys: str) -> None:
+    """The driver does not have these values any more, e.g. no rpm command in DAC in."""
+    with _lock:
+        for key in keys:
+            _buffers.pop(key, None)
+            _avg.pop(key, None)
+            _raw.pop(key, None)
 
 
 def note_wired(rpm: float) -> None:

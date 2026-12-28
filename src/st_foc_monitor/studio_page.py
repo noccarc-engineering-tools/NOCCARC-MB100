@@ -3561,6 +3561,7 @@ class StudioPage:
                 }
                 for w in self.watches
             ],
+            "drive_mode": drive_link_share.mode_log(time.time())[0][1] or None,
         }
         self.logger = studio_export.ContinuousLogger(folder, cols, meta)
         self._set_export_lbl("Log writing")
@@ -3579,7 +3580,7 @@ class StudioPage:
         except Exception:
             hz = None
         try:
-            log.close(extra_meta={"achieved_hz": hz})
+            log.close(extra_meta={"achieved_hz": hz, "drive_mode_log": self._drive_mode_log(log.t0)})
         except Exception:
             pass
         self._set_export_lbl("Log saved")
@@ -3589,6 +3590,14 @@ class StudioPage:
             )
         else:
             self.status.set("Log saved (CSV + JSONL). Achieved ~%.1f Hz" % (hz or 0.0))
+
+    @staticmethod
+    def _drive_mode_log(t_start):
+        """Mode the board reported during a capture, and when it changed."""
+        return [
+            {"time_ms": round((t_seen - t_start) * 1000.0, 1), "mode": name or None}
+            for t_seen, name in drive_link_share.mode_log(t_start)
+        ]
 
     def _needs_rt_worker(self) -> bool:
         return self.continuous.get() or self._rate() >= 200

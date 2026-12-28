@@ -44,6 +44,12 @@ FAULT_ACK = 0x38
 MODE_SELECT = 0x100
 # Keep reading the mode while it waits: 1 handover, 8 six-step stopping, 9 re-init.
 MODE_BUSY = (1, 8, 9)
+# A mode command is sent again when its reply is lost. The board takes a repeat of
+# the same mode as the same request.
+MODE_TRIES = 4
+# The active mode is read back all the time: one short request per second.
+MODE_POLL_S = 1.0
+MODE_BUSY_POLL_S = 0.4
 # MCP user callback 1 (firmware 1.42+). Payload is a command byte and its value.
 DRIVE = 0x108
 DRIVE_READ = 0
@@ -732,7 +738,11 @@ class BoardLink:
         self._ser = None
         self._data_crc = 0
         self._mode_code = 0
+        self._mode_req = 0
         self._mode_watch = 0.0
+        # Two refused reads and never a good one: this firmware has no mode command.
+        self._mode_bad = 0
+        self._mode_ok = False
         # Firmware before 1.42 has no drive callback. One failed read stops the polling.
         self._drive_ok = True
         self._drive_next = 0.0
@@ -992,17 +1002,68 @@ class BoardLink:
                     self._fault_next = 0.0
                 self._emit("status", "fault clear sent")
             elif name == "mode":
-                if command[1] in (1, 2, 3):
-                    self._mode_code = int(command[1])
-                    self._transact(mode_payload(command[1]))
-                    time.sleep(0.04)
-                reply = self._transact(mode_payload(0))
-                report = parse_mode(reply)
-                self._emit("mode", report)
-                if report["transition"] in MODE_BUSY:
-                    self._mode_watch = time.monotonic() + 0.4
+                self._set_mode(int(command[1]), int(command[2]) if len(command) > 2 else 0)
         except (ValueError, serial.SerialException, OSError) as exc:
             self._emit("status", str(exc))
+
+    def _set_mode(self, code, request=0):
+        """Send a mode and read back what the board runs. 0 only reads.
+
+        A lost reply used to drop the command with no sign of it. Now it is sent
+        again, and "mode_failed" tells the window when no try got an answer.
+        """
+        taken = code not in (1, 2, 3)
+        if not taken:
+            self._mode_code = code
+            self._mode_req = request
+        error = "no reply"
+        for _attempt in range(MODE_TRIES):
+            if self._stop.is_set():
+                return
+            try:
+                if not taken:
+                    status = self._transact(mode_payload(code))
+                    parse_mode(status)
+                    taken = True
+                    time.sleep(0.04)
+                self._read_mode()
+                return
+            except ValueError as exc:
+                # The board answered but has no mode command, or cut it short.
+                error = str(exc)
+                self._clear_input()
+            except (serial.SerialException, OSError) as exc:
+                error = str(exc)
+                self._clear_input()
+        self._emit("mode_failed", {"asked": code, "request": request, "error": error})
+
+    def _read_mode(self):
+        report = parse_mode(self._transact(mode_payload(0)))
+        report["asked"] = self._mode_code
+        report["request"] = self._mode_req
+        self._mode_ok = True
+        busy = report["transition"] in MODE_BUSY
+        self._mode_watch = time.monotonic() + (MODE_BUSY_POLL_S if busy else MODE_POLL_S)
+        self._emit("mode", report)
+
+    def _poll_mode(self):
+        if (self._mode_bad >= 2 and not self._mode_ok) or time.monotonic() < self._mode_watch:
+            return
+        self._mode_watch = time.monotonic() + MODE_BUSY_POLL_S
+        try:
+            self._read_mode()
+        except ValueError:
+            self._mode_bad += 1
+        except (serial.SerialException, OSError, TypeError):
+            # One lost reply. The next poll asks again.
+            pass
+
+    def _clear_input(self):
+        """Drop a late or broken reply, so the next request does not read it as its own."""
+        time.sleep(0.02)
+        reset = getattr(self._ser, "reset_input_buffer", None)
+        if reset is not None:
+            reset()
 
     def _drive(self, cmd, value=None):
         """Send one drive command and report the reply. A refused set reports status 1."""
@@ -1117,18 +1178,14 @@ class BoardLink:
         self._poll_fault()
         if self._speed_pending():
             return
-        if self._mode_watch and time.monotonic() >= self._mode_watch:
-            self._mode_watch = 0.0
-            try:
-                report = parse_mode(self._transact(mode_payload(0)))
-            except (ValueError, serial.SerialException, OSError, TypeError):
-                self._mode_watch = time.monotonic() + 0.4
-                return
-            self._emit("mode", report)
-            if report["transition"] in MODE_BUSY:
-                self._mode_watch = time.monotonic() + 0.4
+        self._poll_mode()
 
     def _transact(self, payload):
+        # The board only speaks when asked. Bytes already here are a late reply to
+        # an older request, and reading them would shift every answer by one.
+        late = getattr(self._ser, "in_waiting", 0)
+        if late:
+            self._ser.read(late)
         self._write_request(payload)
         deadline = time.monotonic() + 0.5
         while time.monotonic() < deadline:

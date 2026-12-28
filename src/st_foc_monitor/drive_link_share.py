@@ -30,6 +30,7 @@ MONITOR_FIELDS: Tuple[Tuple[str, str, str], ...] = (
     ("power", "dl.power", "W"),
     ("current", "dl.current", "A"),  # Macawi: peak motor current of the last turn
     ("faults", "dl.faults", ""),
+    ("mode", "dl.mode", ""),  # read from the board: 1 six-step, 2 Hall FOC, 3 sensorless
     ("fall_target_rpm", "dl.fall_target_rpm", "rpm"),
     ("fall_i_cmd_ma", "dl.fall_i_cmd_ma", "mA"),
     ("fall_v_mv", "dl.fall_v_mv", "mV"),
@@ -73,6 +74,8 @@ SPEED_EDGE_FIFO_MAX = 8
 DRIVE_FIELDS: Tuple[Tuple[str, str, str], ...] = MONITOR_FIELDS
 
 MA_WINDOW = 50
+# A code, not a measurement. The mean of 2 and 3 is not a mode.
+NO_AVERAGE = ("mode",)
 
 _lock = threading.Lock()
 _buffers: Dict[str, Deque[float]] = {}
@@ -88,6 +91,8 @@ _speed_edges: Deque[float] = collections.deque()
 _echo: Dict[str, float] = {}
 # Optional wake callbacks (Drive Link owner) — fire after queue so UART drains ASAP.
 _write_wake: List = []
+# Mode the board reports, by name, with the host time it was first seen.
+_modes: Deque[Tuple[float, str]] = collections.deque(maxlen=500)
 
 
 def catalog() -> List[Tuple[str, str, str]]:
@@ -131,7 +136,7 @@ def publish(sample: Dict[str, Any], t_host: Optional[float] = None) -> None:
                 continue
             buf = _buffers.get(key)
             if buf is None:
-                buf = collections.deque(maxlen=MA_WINDOW)
+                buf = collections.deque(maxlen=1 if key in NO_AVERAGE else MA_WINDOW)
                 _buffers[key] = buf
             buf.append(raw)
             _raw[key] = raw
@@ -148,6 +153,32 @@ def mark_disconnected() -> None:
         _connected_hint = False
         _pending.clear()
         _speed_edges.clear()
+        for box in (_buffers, _avg, _raw):
+            box.pop("mode", None)
+        _add_mode("")
+
+
+def _add_mode(name: str) -> None:
+    """Caller holds the lock. "" is not known, e.g. the cable is out."""
+    if (_modes[-1][1] if _modes else "") != name:
+        _modes.append((time.time(), name))
+
+
+def note_mode(name: str) -> None:
+    """Drive Link calls this with the mode the board reports, not the one picked."""
+    with _lock:
+        _add_mode(str(name or ""))
+
+
+def mode_log(t_start: Optional[float] = None) -> List[Tuple[float, str]]:
+    """Mode at t_start and every change after it, as (host time, name)."""
+    with _lock:
+        rows = list(_modes)
+    if t_start is None:
+        return rows
+    before = [row for row in rows if row[0] <= t_start]
+    first = [(t_start, before[-1][1] if before else "")]
+    return first + [row for row in rows if row[0] > t_start]
 
 
 def reset() -> None:
@@ -157,6 +188,7 @@ def reset() -> None:
         _buffers.clear()
         _avg.clear()
         _raw.clear()
+        _add_mode("")
         _t_host = 0.0
 
 

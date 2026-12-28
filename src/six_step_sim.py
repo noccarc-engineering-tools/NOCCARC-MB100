@@ -191,6 +191,8 @@ MACAWI_ANALOG_RPM = 100000.0
 # Section 6.4: the driver stops the motor after 500 ms without a request. A
 # lost echo is sent again after 200 ms, so 200 ms here stays inside that.
 MACAWI_KEEP_MS = 200
+# The board is asked for its mode once a second. Older than this is not shown as real.
+ST_MODE_STALE_S = 5.0
 ST_SOURCE_LABELS = ("Python", "PWM input", "Test duty")
 ST_SOURCE_CODE = {"Python": 0, "PWM input": 1, "Test duty": 2}
 
@@ -1986,6 +1988,13 @@ class DriveLink:
         tk.Label(command, text="Mode", bg="#f8fafc", fg="#475569", font=("Segoe UI", 9)).pack(side=tk.LEFT, padx=(8, 2))
         self.drive_mode = tk.StringVar(value="Hall FOC")
         self._st_mode_chosen = False
+        # Mode the board reports. The menu follows it; None is not read yet.
+        self.st_active_mode = None
+        self._st_mode_seen = None
+        self._st_mode_want = 0
+        self._st_mode_req = 0
+        self._st_mode_note = ""
+        self._st_mode_at = 0.0
         self.mode_menu = tk.OptionMenu(command, self.drive_mode, *DRIVE_MODE_LABELS,
                                        command=self._on_mode_pick)
         self.mode_menu.configure(width=10, font=("Segoe UI", 9), relief=tk.FLAT, bg="#f8fafc")
@@ -2102,13 +2111,18 @@ class DriveLink:
         note.pack(fill=tk.X, padx=8, pady=(4, 0))
         tk.Label(
             note,
-            text="ST starts in sensorless. Hall can be selected before the start or while it runs. Six-step is entered and left only at rest; the board stops the motor first.",
+            text="ST powers up in Hall FOC. Hall FOC and sensorless can be changed at rest or while it runs. Six-step is entered and left only at rest; the board stops the motor first.",
             bg="#f8fafc", fg="#64748b", font=("Segoe UI", 8), anchor="w",
         ).pack(side=tk.LEFT)
 
         monitors = tk.Frame(panel, bg="#f8fafc")
         monitors.pack(fill=tk.X, padx=8, pady=2)
         self.st_lbl = {}
+        tk.Label(monitors, text="Mode on the board", bg="#f8fafc", fg="#64748b",
+                 font=("Segoe UI", 8)).pack(side=tk.LEFT, padx=(8, 2))
+        self.st_mode_lbl = tk.Label(monitors, text="—", bg="#f8fafc", fg="#64748b",
+                                    font=("Segoe UI", 11, "bold"), width=32, anchor="w")
+        self.st_mode_lbl.pack(side=tk.LEFT)
         for key, title in (
             ("vbus", "Bus V"),
             ("power", "Power W"),
@@ -2537,6 +2551,7 @@ class DriveLink:
         self._reset_drive_share()
         self.st_board = link_mod.BoardLink()
         self.st_board_source = None
+        self._forget_st_mode()
         self.connected = True
         self.link_kind = "ST"
         self.st_motor_running = False
@@ -2551,7 +2566,7 @@ class DriveLink:
             pass
         code = self._st_mode_code()
         if self._st_mode_chosen and code != 0:
-            self.st_board.send(("mode", code))
+            self._ask_st_mode(code)
         self._st_pump()
 
     def _st(self):
@@ -2566,7 +2581,9 @@ class DriveLink:
             return
         try:
             self._drain_studio_drive_writes()
-            while True:
+            # Only what waits now. If samples come faster than the window draws,
+            # an open loop here never ends and the window freezes.
+            for _event in range(board.events.qsize()):
                 try:
                     kind, payload = board.events.get_nowait()
                 except queue.Empty:
@@ -2578,6 +2595,8 @@ class DriveLink:
                     self._on_st_sample(payload)
                 elif kind == "mode":
                     self._show_st_mode(payload)
+                elif kind == "mode_failed":
+                    self._st_mode_failed(payload)
                 elif kind == "drive":
                     self._show_st_drive(payload)
                 elif kind == "board_info":
@@ -2599,6 +2618,8 @@ class DriveLink:
                             pass
         except Exception as exc:
             self.status_lbl.configure(text="ST  %s" % exc)
+        if self.st_active_mode and time.monotonic() - self._st_mode_at > ST_MODE_STALE_S:
+            self._st_mode_lost()
         if self.st_board is not None:
             # UI/telemetry only — speed_cmd wakes via _kick_st_drain (no wait for this).
             self.st_job = self.root.after(20, self._st_pump)
@@ -2788,7 +2809,10 @@ class DriveLink:
         self.rpm = raw_rpm
         self.temp_c = sample["temp"]
         self.st_fault_text = sample.get("fault", "none")
-        self._publish_drive_share(sample)
+        if self.st_active_mode:
+            self._publish_drive_share(dict(sample, mode=self.st_active_mode))
+        else:
+            self._publish_drive_share(sample)
         # Board idle/fault while we thought we were running — next cmd must RUN again.
         try:
             if self.st_motor_running and abs(float(raw_rpm)) < 200.0:
@@ -2969,12 +2993,113 @@ class DriveLink:
     def _mode_code(self):
         return DRIVE_MODE_CODE.get(self.drive_mode.get(), 3)
 
+    def _real_mode_name(self):
+        if self._st():
+            return ST_MODE_NAME[self.st_active_mode] if self.st_active_mode else "not read"
+        return self.drive_mode.get()
+
     def _st_mode_code(self):
         if not self._st_mode_chosen:
             return 0
         return ST_MODE_CODE.get(self.drive_mode.get(), 0)
 
+    def _ask_st_mode(self, code):
+        self._st_mode_req += 1
+        self._st_mode_want = code
+        self._st_mode_note = ""
+        self.st_board.send(("mode", code, self._st_mode_req))
+        self._paint_st_mode()
+
+    def _forget_st_mode(self):
+        self.st_active_mode = None
+        self._st_mode_seen = None
+        self._st_mode_want = 0
+        self._st_mode_note = ""
+        self._paint_st_mode()
+
+    def _paint_st_mode(self):
+        """The label shows only what the board reports, plus a change on its way."""
+        now = ST_MODE_NAME[self.st_active_mode] if self.st_active_mode else "—"
+        want = self._st_mode_want
+        if want and want != self.st_active_mode:
+            self.st_mode_lbl.configure(text="%s → %s ..." % (now, ST_MODE_NAME[want]), fg="#b45309")
+        elif self._st_mode_note:
+            self.st_mode_lbl.configure(text="%s  (%s)" % (now, self._st_mode_note), fg="#b91c1c")
+        else:
+            self.st_mode_lbl.configure(text=now, fg="#15803d" if self.st_active_mode else "#64748b")
+
+    def _st_mode_lost(self):
+        """No answer for some seconds: an old mode must not stay on screen as the real one."""
+        self.st_active_mode = None
+        self._st_mode_seen = None
+        self._st_mode_note = "board does not answer"
+        try:
+            self._drive_link_share_mod().note_mode("")
+            self._drive_link_share_mod().forget("mode")
+        except Exception:
+            pass
+        self._st_menu_follows_board()
+        self._paint_st_mode()
+
+    def _st_menu_follows_board(self):
+        if self.protocol.get() == "ST Hall FOC":
+            self.drive_mode.set(ST_MODE_NAME[self.st_active_mode] if self.st_active_mode else "—")
+
+    def _st_mode_failed(self, report):
+        if report.get("request") != self._st_mode_req or not self._st_mode_want:
+            return
+        name = ST_MODE_NAME.get(self._st_mode_want, "—")
+        self._st_mode_want = 0
+        self._st_mode_chosen = False
+        self._st_mode_note = "%s not set" % name
+        self._st_menu_follows_board()
+        self._paint_st_mode()
+        self.status_lbl.configure(text="%s NOT set: %s. Pick it again." % (name, report.get("error")))
+
     def _show_st_mode(self, report):
+        """The board's own answer, once a second. The menu and the label follow it."""
+        code = report.get("active")
+        code = code if code in (1, 2, 3) else None
+        busy = report.get("transition") in (1, 8, 9)
+        before = self.st_active_mode
+        self.st_active_mode = code
+        self._st_mode_at = time.monotonic()
+        try:
+            self._drive_link_share_mod().note_mode(ST_MODE_NAME[code] if code else "")
+        except Exception:
+            pass
+        want = self._st_mode_want
+        answered = bool(want) and report.get("request") == self._st_mode_req
+        refused = False
+        if answered and (code == want or not busy):
+            # Done, or the board has given up and stays in its old mode.
+            self._st_mode_want = 0
+            refused = code != want
+            self._st_mode_note = "%s refused" % ST_MODE_NAME[want] if refused else ""
+        if refused or (not self._st_mode_want and before is not None and code != before and code != want):
+            # A later connect must not send a mode the board does not run.
+            self._st_mode_chosen = False
+            if not refused:
+                self._st_mode_note = "changed by the board"
+        if self._st_mode_note == "board does not answer":
+            self._st_mode_note = ""
+        if not self._st_mode_want:
+            self._st_menu_follows_board()
+        self._paint_st_mode()
+        seen = (code, report.get("transition"))
+        if not (answered or busy or seen != self._st_mode_seen):
+            return
+        first = self._st_mode_seen is None
+        self._st_mode_seen = seen
+        if refused:
+            self.status_lbl.configure(text="%s refused, still %s. %s" % (
+                ST_MODE_NAME[want], ST_MODE_NAME.get(code, "—"),
+                "Lower the speed, pick again." if report.get("transition") == 4 else
+                "Board: " + ST_TRANSITION.get(report.get("transition"), "—")))
+            return
+        if not (answered or want or first) and code != before:
+            self.status_lbl.configure(text="Board changed to %s by itself (restart?)" % ST_MODE_NAME.get(code, "—"))
+            return
         active = ST_MODE_NAME.get(report.get("active"), "—")
         transition = ST_TRANSITION.get(report.get("transition"), "—")
         if report.get("transition") == 3:
@@ -2989,7 +3114,7 @@ class DriveLink:
             text = "Sensorless is armed. Starting does not use the Hall sensors."
         elif report.get("transition") == 4:
             text = "Mode stayed %s. Angles did not agree in 500 ms." % active
-        elif report.get("transition") == 1 and report.get("active") == 3:
+        elif report.get("transition") == 1 and report.get("active") == 3 and self._st_mode_want != 2:
             text = "Sensorless start, observer not locked yet, %d ms" % report.get("wait_ms", 0)
         else:
             text = "Mode %s, %s, %d ms" % (active, transition, report.get("wait_ms", 0))
@@ -3000,14 +3125,15 @@ class DriveLink:
             code = ST_MODE_CODE.get(self.drive_mode.get(), 0)
             if code == 0:
                 self._st_mode_chosen = False
+                self._st_menu_follows_board() if self.connected else None
                 self.status_lbl.configure(text="Mode 0 — no switch sent")
                 return
             self._st_mode_chosen = True
             if not self.connected or self.st_board is None:
                 self.status_lbl.configure(text="Connect ST Hall FOC to apply the mode")
                 return
-            self.st_board.send(("mode", code))
-            self.status_lbl.configure(text="Mode request %d sent" % code)
+            self._ask_st_mode(code)
+            self.status_lbl.configure(text="Asked for %s, waiting for the board" % ST_MODE_NAME[code])
             return
         if self._macawi():
             self.status_lbl.configure(text="Macawi runs FOC only")
@@ -3067,6 +3193,7 @@ class DriveLink:
         except Exception:
             pass
         self.connect_btn.configure(text="Connect")
+        self._forget_st_mode()
         self.uart_mode = False
         self.macawi_active = None
         self._show_macawi_source()
@@ -4532,10 +4659,12 @@ class DriveLink:
             "firmware_version": (self.st_board_info or {}).get("firmware_version"),
             "firmware_build": (self.st_board_info or {}).get("firmware_build"),
             "fault_record": self.st_fault_record,
-            "driving_mode": self.drive_mode.get(),
+            "driving_mode": self._real_mode_name(),
+            "driving_mode_read_from_board": self._st() and self.st_active_mode is not None,
             "graph": self.graph_var.get(),
             "y_unit": "A" if self._is_amp_graph() else "rpm",
-            "driving_mode_code": None if self._macawi() else self._mode_code(),
+            "driving_mode_code": (
+                None if self._macawi() else self.st_active_mode if self._st() else self._mode_code()),
             "speed_source": MACAWI_SOURCE_NAME.get(self.macawi_active) if self._macawi() else None,
             "monitor_300ms": self._st_monitor_block(),
             "performance": None if self.st_run is None else self.st_run.current(time.monotonic()),
@@ -4543,7 +4672,7 @@ class DriveLink:
                 "speed_ref_rpm": self.st_sent_speed,
                 "ramp_target_rpm": self.st_sent_ramp,
                 "ramp_duration_ms": self.st_sent_ramp_ms,
-                "mode": "Hall FOC" if self.link_kind == "ST" else self.drive_mode.get(),
+                "mode": self._real_mode_name(),
             },
             "x_major_ms": self.x_major,
             "x_minor_ms": self.x_minor,

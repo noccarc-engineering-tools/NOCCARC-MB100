@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build NOCCARC-MB100 for Linux (PyInstaller onedir).
 # One-time on Ubuntu/Debian:
-#   sudo apt install build-essential python3-venv python3-tk
+#   sudo apt install build-essential python3-venv python3-tk libpython3-dev
 set -euo pipefail
 PACKAGING="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$PACKAGING/.." && pwd)"
@@ -29,6 +29,10 @@ missing=""
 command -v "$CC" >/dev/null 2>&1 || missing="$missing build-essential"
 python3 -c "import venv, ensurepip" >/dev/null 2>&1 || missing="$missing python3-venv"
 python3 -c "import tkinter" >/dev/null 2>&1 || missing="$missing python3-tk"
+# PyInstaller needs the shared Python library. Debian/Ubuntu ship it separately.
+python3 -c 'import ctypes, sysconfig
+name = sysconfig.get_config_var("INSTSONAME") or ""
+if ".so" in name: ctypes.CDLL(name)' >/dev/null 2>&1 || missing="$missing libpython3-dev"
 if [[ -n "$missing" ]]; then
   echo "Missing:$missing" >&2
   echo "Run: sudo apt install$missing" >&2

@@ -82,7 +82,7 @@ powershell -ExecutionPolicy Bypass -File scripts/make_setup_windows.ps1
 
 ### Linux (from the repo root)
 
-One time: `sudo apt install build-essential python3-venv python3-tk gh`
+One time: `sudo apt install build-essential python3-venv python3-tk libpython3-dev gh`
 
 ```bash
 bash scripts/build_linux.sh

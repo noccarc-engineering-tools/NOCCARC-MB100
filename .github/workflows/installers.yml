@@ -22,8 +22,8 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       PUBLISH: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
       - name: Tests
@@ -46,7 +46,8 @@ jobs:
       - name: Build the installer
         shell: pwsh
         run: |
-          $extra = if ($env:PUBLISH -eq "true") { @() } else { @("-SkipPublish") }
+          [string[]]$extra = @()
+          if ($env:PUBLISH -ne "true") { $extra += "-SkipPublish" }
           powershell -ExecutionPolicy Bypass -File scripts/make_setup_windows.ps1 @extra *>&1 | Tee-Object setup.log
           if (-not (Test-Path scripts/NOCCARC-MB100-Setup.exe)) { throw "No installer" }
           if ($env:PUBLISH -eq "true" -and -not (Select-String -Quiet "^Published\." setup.log)) { throw "Not published" }
@@ -67,12 +68,12 @@ jobs:
       - name: System packages
         run: |
           apt-get update -q
-          apt-get install -y -q build-essential python3-venv python3-tk git curl ca-certificates xvfb binutils libusb-1.0-0
+          apt-get install -y -q build-essential python3-venv python3-tk libpython3-dev git curl ca-certificates xvfb binutils libusb-1.0-0
           curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /usr/share/keyrings/githubcli.gpg
           echo "deb [arch=amd64 signed-by=/usr/share/keyrings/githubcli.gpg] https://cli.github.com/packages stable main" > /etc/apt/sources.list.d/github-cli.list
           apt-get update -q
           apt-get install -y -q gh
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Build the app
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"

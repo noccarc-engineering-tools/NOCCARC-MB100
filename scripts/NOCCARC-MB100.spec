@@ -9,7 +9,7 @@ import glob
 import os
 import sys
 
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules, copy_metadata
+from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs, collect_submodules, copy_metadata
 
 SPECDIR = os.path.dirname(os.path.abspath(SPEC))
 _ROOT = os.path.normpath(os.path.join(SPECDIR, ".."))
@@ -42,6 +42,15 @@ if not NATIVE_LIBS:
     raise SystemExit("No native %s in %s - build them first." % (NATIVE_EXT, MONITOR))
 binaries = [(path, "native") for path in NATIVE_LIBS]
 
+# Studio over ST-LINK. Both packages open their library by file path, so the
+# analysis can't see it: cmsis_pack_manager (pyocd targets) and libusb_package
+# (finds the ST-LINK on USB). They must keep their package folder.
+for package in ("cmsis_pack_manager", "libusb_package"):
+    libs = collect_dynamic_libs(package)
+    if not libs:
+        raise SystemExit("No native library in %s - reinstall it." % package)
+    binaries += libs
+
 hiddenimports = [
     "serial",
     "serial.tools.list_ports",
@@ -70,6 +79,8 @@ hiddenimports = [
 hiddenimports += collect_submodules("pyocd.probe")
 hiddenimports += collect_submodules("pyocd.rtos")
 hiddenimports += collect_submodules("usb.backend")
+hiddenimports += collect_submodules("cmsis_pack_manager")
+hiddenimports += collect_submodules("libusb_package")
 
 a = Analysis(
     [os.path.join(SIM_DIR, "six_step_sim.py")],

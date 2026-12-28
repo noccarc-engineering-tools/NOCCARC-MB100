@@ -4846,6 +4846,32 @@ def _serial_modules():
         return None, None
 
 
+def _check_studio_libs():
+    """Load everything Studio needs for the ST-LINK. No probe is opened.
+
+    The built app must have it all. From source it is skipped without pyocd.
+    """
+    try:
+        from pyocd.core.helpers import ConnectHelper
+        from pyocd.target import TARGET
+        from pyocd.target.pack import pack_target
+    except ImportError:
+        if getattr(sys, "frozen", False):
+            raise
+        return
+    import capstone
+    import cmsis_pack_manager
+    import libusb_package
+
+    assert ConnectHelper is not None and capstone.cs_version()[0] >= 4
+    cmsis_pack_manager.Cache(True, True)
+    assert libusb_package.get_library_path() is not None, "libusb is missing"
+    assert libusb_package.get_libusb1_backend() is not None, "libusb does not load"
+    assert "cortex_m" in TARGET and "stm32h743xx" in TARGET
+    # The step pyocd takes for the STSPIN32G4 when a probe is connected.
+    pack_target.ManagedPacks.populate_target("stm32g431cb")
+
+
 def _check_frames():
     assert command_frame(1, 30000) == bytes.fromhex("2401000075305A40")
     assert command_frame(1, 500) == bytes.fromhex("2401000001F46140")
@@ -5223,6 +5249,7 @@ def main():
         return
     if "--self-test" in sys.argv:
         _check_frames()
+        _check_studio_libs()
         if "--ui" not in sys.argv:
             return
     root = tk.Tk()

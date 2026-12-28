@@ -40,6 +40,8 @@ jobs:
         shell: pwsh
         run: |
           $app = (Get-Content scripts/last_dist.txt -Raw).Trim()
+          # A team PC has no Python. Don't let the app borrow a library from it.
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
           $p = Start-Process "$app/NOCCARC-MB100.exe" "--self-test","--ui" -PassThru
           if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "The built app did not close" }
           if ($p.ExitCode) { throw "The built app failed, exit $($p.ExitCode)" }

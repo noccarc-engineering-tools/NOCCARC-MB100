@@ -139,6 +139,8 @@ STREAM_STEP_MS = 2
 STREAM_VALUES = 8
 STREAM_BYTES = 4 + 2 * STREAM_VALUES + 2
 STREAM_RETRY_S = 2.0
+# A reply comes within about 20 ms. After damaged bytes, wait only this long for it.
+DAMAGED_WAIT_S = 0.04
 STREAM_TRIES = 3
 # Host time of a value comes from the packet with the least delay in this window.
 STREAM_CLOCK_S = 3.0
@@ -818,6 +820,7 @@ class BoardLink:
         self._stream_bad = 0
         self._framed = False
         self._rx = bytearray()
+        self._rx_bad_at = None
         self._commands = queue.Queue()
         self._thread = None
         self._stop = threading.Event()
@@ -1379,6 +1382,8 @@ class BoardLink:
                 good = size <= FRAME_MAX
             if not good:
                 del self._rx[0]
+                if self._rx_bad_at is None:
+                    self._rx_bad_at = time.monotonic()
                 continue
             if len(self._rx) < size:
                 return None
@@ -1398,7 +1403,9 @@ class BoardLink:
                 body = packet[1][:-2] if self._data_crc else packet[1]
                 self._take_stream(body)
                 continue
-            if time.monotonic() >= deadline:
+            now = time.monotonic()
+            if now >= deadline or (self._rx_bad_at is not None and now >= self._rx_bad_at + DAMAGED_WAIT_S):
+                # Very likely the reply was in the damaged bytes. Ask again, don't hold the link.
                 return None
             chunk = self._ser.read(max(1, getattr(self._ser, "in_waiting", 0)))
             if chunk:
@@ -1413,6 +1420,7 @@ class BoardLink:
                 self._rx.extend(self._ser.read(late))
             while self._read_framed(0.0) is not None:
                 pass
+            self._rx_bad_at = None
         elif late:
             self._ser.read(late)
         self._write_request(payload)

@@ -465,7 +465,10 @@ class ModeTests(unittest.TestCase):
                 self.run_for(3, self.settled)
                 count = len(self.ui.st_history)
                 rows, _meta = self.studio_log(folder, 3)
-                self.assertGreater(len(self.ui.st_history), count + (90 if "no_stream" in state else 25))
+                live = [item["t"] for item in list(self.ui.st_history)[count:]]
+                self.assertGreater(len(live), 25)
+                # A damaged reply is asked for again at once. The link must not wait its 0.5 s.
+                self.assertLess(max(b - a for a, b in zip(live, live[1:])), 0.35)
                 self.assertGreater(len(set(rpm for _t, rpm in rows)), 60)
                 self.assertEqual(self.shown(), ("Hall FOC", "Hall FOC"))
                 self.ui._toggle()

@@ -40,7 +40,8 @@ class Board:
 
     def true_rpm(self, wall):
         """6 rpm more every 2 ms, so each value names its own time."""
-        return 6000 + 6 * int((wall - self.born) / 0.002)
+        # A read right on a step must not fall to either side of it by rounding.
+        return 6000 + 6 * int((wall - self.born) / 0.002 + 0.01)
 
     def time_of(self, rpm):
         return self.born + (rpm - 6000) / 6 * 0.002

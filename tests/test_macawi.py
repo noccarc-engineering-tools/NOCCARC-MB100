@@ -360,6 +360,19 @@ class MacawiInputTests(unittest.TestCase):
                 self.assertGreater(self.page.rpm, 6000)
                 self.page._toggle()
 
+    def test_short_window_freeze_keeps_the_motor_and_a_hang_stops_it(self):
+        for freeze, stops in ((0.3, 0), (0.7, 1)):
+            for phase in range(3):
+                with self.subTest(freeze=freeze, phase=phase):
+                    driver = self.use()
+                    self.connect()
+                    self.set_rpm("30000")
+                    self.wait(0.03 * phase)
+                    time.sleep(freeze)
+                    self.wait(0.15)
+                    self.assertEqual((driver.timeouts, driver.target), (stops, 0 if stops else 30000))
+                    self.page._toggle()
+
     def test_log_when_the_driver_skips_slows_or_refuses(self):
         for state, step in (({"skip": 20}, 3.15), ({"shortest_ms": 5}, 5.0), ({"refuse": True}, None)):
             with self.subTest(**state), tempfile.TemporaryDirectory() as folder:

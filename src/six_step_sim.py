@@ -191,8 +191,9 @@ MACAWI_SOURCE_NAME = {"U": "UART (Python)", "A": "DAC in (0-5 V)"}
 MACAWI_ANALOG_V = 5.0
 MACAWI_ANALOG_RPM = 100000.0
 # Section 6.4: the driver stops the motor after 500 ms without a request. A
-# lost echo is sent again after 200 ms, so 200 ms here stays inside that.
-MACAWI_KEEP_MS = 200
+# lost echo is sent again after 200 ms. With an echo every 100 ms the window may
+# also stand still for almost 400 ms. A window that really hangs still stops the motor.
+MACAWI_KEEP_MS = 100
 # Section 6.13: status interval in ms, then the tags. Temperature, current and faults
 # every 10 ms is the normal request.
 MACAWI_STATUS = b"S000A#!>="

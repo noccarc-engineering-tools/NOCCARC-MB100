@@ -337,9 +337,11 @@ class ModeTests(unittest.TestCase):
         self.assertEqual(self.ui.st_mode_lbl["text"], "—")
         self.assertGreater(len(self.ui.st_history), 20)
         self.ui._toggle()
+        begin = time.monotonic()
         self.open(HALL)
         self.run_for(3)
-        self.assertLessEqual(self.board.reads, 4)
+        # Once a second, and once at connect.
+        self.assertLessEqual(self.board.reads, time.monotonic() - begin + 1)
 
     def test_studio_capture_keeps_the_mode(self):
         self.open(SL)

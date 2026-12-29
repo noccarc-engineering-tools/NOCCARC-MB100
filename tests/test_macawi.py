@@ -342,7 +342,10 @@ class MacawiInputTests(unittest.TestCase):
                     on_start=lambda: self.set_rpm("30000"), on_saved=motor)
                 gap, early, late = self.log_quality(rows, driver)
                 self.assertLess(gap, 0.0052)
-                self.assertGreater(early, -0.004)
+                # The driver leaves a status out while it answers the temperature request, and
+                # the app notices after 0.15 s. Until then a value is one message (3 ms) early,
+                # and the port is read every 2 ms.
+                self.assertGreater(early, -0.006)
                 self.assertLess(late, 0.009)
                 info = meta["dl_rpm_stream"]
                 self.assertEqual((info["driver"], info["asked_ms"]), ("Macawi", 3))

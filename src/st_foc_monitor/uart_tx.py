@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import functools
 import sys
 from pathlib import Path
 from typing import Callable
@@ -21,7 +22,9 @@ def dll_path() -> Path:
     return Path(__file__).resolve().parent / "native" / ("uart_tx" + ext)
 
 
+@functools.lru_cache(maxsize=None)
 def load():
+    """Loaded once. Looking for the file on every message cost the app time."""
     path = dll_path()
     if not path.is_file():
         raise FileNotFoundError("UART write library is missing: %s" % path)

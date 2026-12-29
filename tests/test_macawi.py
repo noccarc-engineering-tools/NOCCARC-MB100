@@ -5,8 +5,12 @@ with the app. It needs a screen, so it is skipped where tkinter cannot open one.
 Run: python -m unittest test_macawi
 """
 
+import gc
+import json
 import os
 import sys
+import tempfile
+import threading
 import time
 import tkinter as tk
 import unittest
@@ -15,6 +19,9 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 for _folder in (os.path.join(_HERE, "..", "..", "sim"), os.path.join(_HERE, "..", "src")):
     if os.path.isfile(os.path.join(_folder, "six_step_sim.py")):
         sys.path.insert(0, os.path.abspath(_folder))
+_MONITOR = os.path.join(_HERE, "..", "src", "st_foc_monitor")
+if os.path.isdir(_MONITOR):
+    sys.path.insert(0, os.path.abspath(_MONITOR))
 
 import six_step_sim as app
 
@@ -116,6 +123,136 @@ class Driver:
             self.send(b"e" + body)
 
 
+class FastDriver(Driver):
+    """The same driver with real message times on the UART and a USB adapter behind it."""
+
+    def __init__(self, hold_s=0.0, shortest_ms=1, refuse=False, skip=0):
+        self.lock = threading.RLock()
+        self.hold_s, self.shortest, self.refuse, self.skip = hold_s, shortest_ms, refuse, skip
+        self.free_at = self.next_status = self.flush_at = time.time()
+        self.born = time.time()
+        self.line, self.held = [], bytearray()
+        self.interval, self.asked, self.sent, self.dropped, self.temps = 0.01, [], 0, 0, 0
+        super().__init__()
+
+    def true_rpm(self, at):
+        return 6000 + int((at - self.born) * 2000)
+
+    def time_of(self, rpm):
+        return self.born + (rpm - 6000) / 2000
+
+    def put(self, payload, at):
+        start = max(at, self.free_at)
+        frame = payload + b"%02X" % crc8(payload) + b"\x17"
+        self.free_at = start + len(frame) * 10 / 115200
+        self.line.append((self.free_at, frame))
+
+    def send(self, payload):
+        self.put(payload, time.time() + 0.0005)
+
+    def run(self):
+        now = time.time()
+        while self.next_status <= now:
+            at = self.next_status
+            self.next_status += self.interval
+            self.sent += 1
+            if self.free_at > at or (self.skip and self.sent % self.skip == 0):
+                self.dropped += 1
+                continue
+            value = {"#": b"#00000040", "=": b"=%06X" % self.true_rpm(at), "!": b"!E2", ">": b">03E8"}
+            self.put(b"$" + self.state.encode() + b"".join(value[chr(tag)] for tag in self.tags), at)
+        while self.line and self.line[0][0] <= now:
+            done, frame = self.line.pop(0)
+            while self.hold_s and self.flush_at < done:
+                self.out += self.held
+                self.held.clear()
+                self.flush_at += self.hold_s
+            self.held += frame
+            if not self.hold_s or len(self.held) >= 62:
+                self.out += self.held
+                self.held.clear()
+        if self.hold_s and self.flush_at <= now:
+            self.out += self.held
+            self.held.clear()
+            self.flush_at = now + self.hold_s
+
+    @property
+    def in_waiting(self):
+        with self.lock:
+            self.run()
+            now = time.monotonic()
+            if self.mode == "U" and now - self.last > 0.5 and self.target:
+                self.timeouts += 1
+                self.target = 0
+            return len(self.out)
+
+    def read(self, count):
+        with self.lock:
+            return super().read(count)
+
+    def write(self, data):
+        with self.lock:
+            self.run()
+            super().write(data)
+
+    def answer(self, letter, body):
+        if letter == "S":
+            self.asked.append(int(body[:4], 16))
+            if self.refuse and self.asked[-1] < 10:
+                return self.send(b"s16")
+            self.interval = max(self.asked[-1], self.shortest) / 1000
+        if letter == "T" and body == b"!":
+            self.temps += 1
+            return self.send(b"t!E7")
+        return super().answer(letter, body)
+
+
+def studio_log(case, share, run_for, folder, seconds, before_stop=None, on_start=None, on_saved=None):
+    """A Studio log of dl.rpm with a row every 2 ms, as next to MCU variables."""
+    studio = app._load_studio_page()
+    page = tk.Frame(case.root)
+    page.pack()
+    view = studio.StudioPage(page, folder)
+    try:
+        view.watches.append({"iid": "x", "kind": "drive_link", "role": "monitor", "drive_key": "rpm",
+                             "display": "dl.rpm", "color": "#000", "points": []})
+        view.snap_dir = folder
+        view._reload_snap_dir = lambda: None
+        view.continuous.set(True)
+        if on_start is not None:
+            run_for(0.7)  # the first drawing of the page
+            on_start()
+        case.assertTrue(view._start_logger_if_needed())
+        log, stop = view.logger, threading.Event()
+
+        def rows():
+            while not stop.is_set():
+                log.write_sample(time.time(), {"dl.rpm": share.get_raw("rpm")})
+                time.sleep(0.002)
+
+        writer = threading.Thread(target=rows)
+        writer.start()
+        run_for(seconds)
+        if before_stop is not None:
+            before_stop()
+        stop.set()
+        writer.join()
+        view._stop_logger()
+        if on_saved is not None:
+            on_saved()
+        with open(log.csv_path, encoding="utf-8") as handle:
+            data = [line.split(",") for line in handle.read().split()[1:]]
+        with open(log.meta_path, encoding="utf-8") as handle:
+            meta = json.load(handle)
+        view.watches.clear()
+        return [(log.t0 + float(t) / 1000.0, float(rpm or 0)) for t, rpm in data], meta
+    finally:
+        view.shutdown()
+        page.destroy()
+        del view, page
+        gc.collect()
+
+
 class MacawiInputTests(unittest.TestCase):
     def setUp(self):
         try:
@@ -166,6 +303,121 @@ class MacawiInputTests(unittest.TestCase):
         self.page._start()
         self.wait(seconds)
         return self.driver.seen[first:]
+
+    def use(self, **state):
+        """Swap in the driver with real UART times."""
+        if self.page.connected:
+            self.page._toggle()  # left by a subtest that failed
+        self.driver = driver = FastDriver(**state)
+        app._serial_modules = lambda: (
+            type("Port", (), {"Serial": staticmethod(lambda *a, **k: driver), "SerialException": OSError}), None)
+        self.share = self.page._drive_link_share_mod()
+        return driver
+
+    def log_quality(self, rows, driver):
+        """Median time between new values, and how far each value is from its own time."""
+        rows = [row for row in rows if row[0] > rows[0][0] + 1.0]
+        new = [b[0] for a, b in zip(rows, rows[1:]) if a[1] != b[1]]
+        gaps = sorted(b - a for a, b in zip(new, new[1:]))
+        late = sorted(t - driver.time_of(rpm) for t, rpm in rows)
+        return gaps[len(gaps) // 2], late[len(late) // 20], late[-len(late) // 20]
+
+    def test_log_gets_a_new_rpm_every_3_ms(self):
+        for hold in (0.0, 0.016):
+            with self.subTest(adapter_hold=hold), tempfile.TemporaryDirectory() as folder:
+                driver = self.use(hold_s=hold)
+                self.connect()
+                self.assertEqual(driver.asked, [10])
+                ran = []
+
+                def motor():
+                    self.wait(0.25)
+                    ran.append((driver.timeouts, driver.target))
+
+                def command():
+                    self.assertEqual(self.set_rpm("45000"), ["R00AFC8"])
+
+                rows, meta = studio_log(
+                    self, self.share, self.wait, folder, 3.5, command,
+                    on_start=lambda: self.set_rpm("30000"), on_saved=motor)
+                gap, early, late = self.log_quality(rows, driver)
+                self.assertLess(gap, 0.0052)
+                self.assertGreater(early, -0.004)
+                self.assertLess(late, 0.009)
+                info = meta["dl_rpm_stream"]
+                self.assertEqual((info["driver"], info["asked_ms"]), ("Macawi", 3))
+                self.assertAlmostEqual(info["measured_ms"], 3.0, delta=0.2)
+                self.assertGreater(info["rows"], 0.6 * meta["samples"])
+                # The motor kept running, the temperature is still read, then 10 ms again.
+                self.assertEqual(ran, [(0, 45000)])
+                self.assertGreaterEqual(driver.temps, 2)
+                self.wait(0.6)
+                self.assertEqual(driver.asked, [10, 3, 10])
+                self.assertIsNone(self.page.macawi_fast)
+                self.assertGreater(self.page.rpm, 6000)
+                self.page._toggle()
+
+    def test_log_when_the_driver_skips_slows_or_refuses(self):
+        for state, step in (({"skip": 20}, 3.15), ({"shortest_ms": 5}, 5.0), ({"refuse": True}, None)):
+            with self.subTest(**state), tempfile.TemporaryDirectory() as folder:
+                driver = self.use(**state)
+                self.connect()
+                ran = []
+
+                def motor():
+                    self.wait(0.25)
+                    ran.append((driver.timeouts, driver.target))
+
+                # Opening a Studio page holds the window for longer than the 500 ms limit
+                # of the driver, so the motor starts after it.
+                rows, meta = studio_log(
+                    self, self.share, self.wait, folder, 3,
+                    on_start=lambda: self.set_rpm("30000"), on_saved=motor)
+                _gap, early, late = self.log_quality(rows, driver)
+                self.assertEqual(ran, [(0, 30000)])
+                if step is None:
+                    # As before this change: the polled 10 ms rpm is in the log.
+                    self.assertEqual(meta["dl_rpm_stream"]["rows"], 0)
+                    self.assertEqual(driver.interval, 0.01)
+                    self.assertLess(late, 0.06)
+                else:
+                    self.assertAlmostEqual(meta["dl_rpm_stream"]["measured_ms"], step, delta=0.25)
+                    self.assertGreater(early, -0.008)
+                    self.assertLess(late, 0.014)
+                self.page._toggle()
+
+    def test_power_cycle_and_cable_pulled_during_a_log(self):
+        driver = self.use()
+        self.connect()
+        self.set_rpm("30000")
+        self.share.want_rpm_series(True)
+        try:
+            self.wait(0.8)
+            self.assertEqual(driver.asked, [10, 3])
+            with driver.lock:
+                driver.reboot()
+                driver.interval = 0.01
+            self.wait(1.2)
+            self.assertEqual((driver.mode, driver.target), ("U", 0))
+            self.assertEqual((driver.asked[-1], driver.interval), (3, 0.003))
+            driver.unplugged = True
+            self.wait(0.8)
+            self.assertFalse(self.page.connected)
+            self.assertIsNone(self.page.macawi_fast)
+        finally:
+            self.share.want_rpm_series(False)
+
+    def test_disconnect_during_a_log_puts_10_ms_back(self):
+        driver = self.use()
+        self.connect()
+        self.share.want_rpm_series(True)
+        try:
+            self.wait(0.6)
+            self.assertEqual(driver.asked, [10, 3])
+            self.page._toggle()
+            self.assertEqual(driver.asked, [10, 3, 10])
+        finally:
+            self.share.want_rpm_series(False)
 
     def test_menus(self):
         menu = self.page.mode_menu["menu"]

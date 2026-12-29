@@ -129,6 +129,23 @@ REG_SPEED_RAMP = _reg(6, TYPE_RAW)
 REG_FAULTS = _reg(0, TYPE_32)
 REG_STATUS = _reg(1, 1 << 3)
 
+# The board can send its speed by itself (the ST data log). It is on only while Studio
+# logs dl.rpm: question and answer alone gives one rpm every 16 ms.
+REG_STREAM = _reg(20, TYPE_RAW)
+# Speed of the sensor that runs the motor. In six-step the board has no data log.
+STREAM_SPEED_REG = {2: _reg(60, TYPE_16), 3: _reg(46, TYPE_16)}
+STREAM_STEP_MS = 2
+# Eight values per packet. Shorter packets would take UART time from the replies.
+STREAM_VALUES = 8
+STREAM_BYTES = 4 + 2 * STREAM_VALUES + 2
+STREAM_RETRY_S = 2.0
+STREAM_TRIES = 3
+# Host time of a value comes from the packet with the least delay in this window.
+STREAM_CLOCK_S = 3.0
+STREAM_CLOCK_MIN = 5
+# No reply or stream packet is longer. A longer length is a broken header.
+FRAME_MAX = 300
+
 # Same bit values as Inc/mc_type.h.
 _FAULT_BITS = (
     (0x0001, "FOC rate"),
@@ -286,6 +303,58 @@ def ramp_payload(rpm, duration_ms):
         + struct.pack("<H", motor_register(REG_SPEED_RAMP))
         + struct.pack("<HiH", 6, int(rpm), int(duration_ms) & 0xFFFF)
     )
+
+
+def stream_payload(reg, step_ticks, mark):
+    """Start the board's data log of one 16-bit register. reg 0 stops it."""
+    if not reg:
+        raw = struct.pack("<H", 0) + bytes(6)
+    else:
+        raw = struct.pack("<HBBBBHB", STREAM_BYTES, step_ticks - 1, 1, 255, 0, motor_register(reg), mark) + b"\0"
+    return (
+        struct.pack("<H", motor_command(SET_DATA_ELEMENT))
+        + struct.pack("<H", motor_register(REG_STREAM))
+        + struct.pack("<H", len(raw))
+        + raw
+    )
+
+
+def parse_stream(body, mark):
+    """Board tick of the first value, then the speeds in rpm. None for another log."""
+    count = (len(body) - 6) // 2
+    if count < 1 or len(body) != 6 + 2 * count or body[-2] != mark or body[-1] != 0:
+        return None
+    values = struct.unpack_from("<%dh" % count, body, 4)
+    return struct.unpack_from("<I", body)[0], [value * RPM_PER_UNIT for value in values]
+
+
+class StreamClock:
+    """Puts board ticks on the host clock. The quickest packet has no waiting time in it."""
+
+    def __init__(self, tick_hz):
+        self.tick_hz = tick_hz
+        self._last = None
+        self._ticks = 0
+        self._seen = collections.deque()
+
+    def times(self, tick, count, step_ticks, arrived, wire_s):
+        """Host time of each value, or None until enough packets are in."""
+        gap = 0 if self._last is None else (tick - self._last) & 0xFFFFFFFF
+        if gap > STREAM_CLOCK_S * self.tick_hz:
+            # The board restarted, or its data log stood still.
+            self._seen.clear()
+            gap = 0
+        self._last = tick
+        self._ticks += gap
+        first = self._ticks / self.tick_hz
+        sent = first + (count - 1) * step_ticks / self.tick_hz
+        self._seen.append((arrived, arrived - wire_s - sent))
+        while arrived - self._seen[0][0] > STREAM_CLOCK_S:
+            self._seen.popleft()
+        if len(self._seen) < STREAM_CLOCK_MIN:
+            return None
+        offset = min(item[1] for item in self._seen)
+        return [offset + first + index * step_ticks / self.tick_hz for index in range(count)]
 
 
 def command_payload(command):
@@ -730,8 +799,25 @@ SPEED_FIFO_MAX = 8
 class BoardLink:
     """Owns the serial port on one thread. The window only queues commands."""
 
-    def __init__(self):
+    def __init__(self, on_sample=None, on_series=None, series_wanted=None):
         self.events = queue.Queue()
+        # Called on the serial thread for every sample, at once. The window takes its
+        # events on a 20 ms timer, too late for a log that must keep each value.
+        self._on_sample = on_sample
+        # The board's own rpm stream: on_series takes [(host time, rpm)], and it runs
+        # only while series_wanted() is true.
+        self._on_series = on_series
+        self._series_wanted = series_wanted
+        self._board_mode = 0
+        self._foc_hz = 0
+        self._stream_reg = 0
+        self._stream_mark = 0
+        self._stream_clock = None
+        self._stream_step = 0
+        self._stream_next = 0.0
+        self._stream_bad = 0
+        self._framed = False
+        self._rx = bytearray()
         self._commands = queue.Queue()
         self._thread = None
         self._stop = threading.Event()
@@ -882,6 +968,7 @@ class BoardLink:
                     continue
                 self._poll()
                 self._edge_step()
+                self._stream_update()
         except (serial.SerialException, OSError) as exc:
             self._drop_commands()
             self._emit("status", str(exc))
@@ -889,6 +976,8 @@ class BoardLink:
             self._emit("status", "idle")
         finally:
             if self._ser is not None:
+                # The board must not go on sending to a closed port.
+                self._stream_stop()
                 try:
                     self._ser.close()
                 except serial.SerialException:
@@ -1040,6 +1129,9 @@ class BoardLink:
         if not taken:
             self._mode_code = code
             self._mode_req = request
+            # The other mode has another speed register. The loop starts it again.
+            self._stream_stop()
+            self._board_mode = 0
         error = "no reply"
         for _attempt in range(MODE_TRIES):
             if self._stop.is_set():
@@ -1067,6 +1159,7 @@ class BoardLink:
         report["request"] = self._mode_req
         self._mode_ok = True
         busy = report["transition"] in MODE_BUSY
+        self._board_mode = 0 if busy else report["active"]
         self._mode_watch = time.monotonic() + (MODE_BUSY_POLL_S if busy else MODE_POLL_S)
         self._emit("mode", report)
 
@@ -1102,6 +1195,7 @@ class BoardLink:
         """Ask for the firmware version once. An older image refuses user command 2."""
         self._edge_ok = False
         self._edge_job = None
+        self._foc_hz = 0
         for _attempt in range(3):
             try:
                 info = parse_edge_info(self._transact(edge_payload(EDGE_INFO)))
@@ -1110,6 +1204,7 @@ class BoardLink:
             except (serial.SerialException, OSError):
                 continue
             self._edge_ok = True
+            self._foc_hz = int(info["speed_rate_hz"])
             self._emit("board_info", info)
             return
         self._emit("board_info", None)
@@ -1188,6 +1283,8 @@ class BoardLink:
             time.sleep(0.01)
             return
         sample["t"] = time.monotonic()
+        if self._on_sample is not None:
+            self._on_sample(sample)
         self._emit("sample", sample)
         # Prefer pending speed over optional drive/mode follow-ups (fall/rise latency).
         if self._speed_pending():
@@ -1205,11 +1302,118 @@ class BoardLink:
             return
         self._poll_mode()
 
+    def _stream_update(self):
+        """Start, change or stop the board's rpm stream. Speed commands go first."""
+        if self._on_series is None or self._series_wanted is None or self._speed_pending():
+            return
+        if not self._series_wanted():
+            self._stream_bad = 0
+            self._stream_stop()
+            return
+        if self._board_mode == 0:
+            return
+        reg = STREAM_SPEED_REG.get(self._board_mode, 0)
+        step = self._foc_hz * STREAM_STEP_MS // 1000
+        if not 2 <= step <= 256:
+            reg = 0
+        if reg == self._stream_reg:
+            return
+        self._stream_stop()
+        if reg == 0 or self._stream_bad >= STREAM_TRIES or time.monotonic() < self._stream_next:
+            return
+        self._stream_mark = self._stream_mark % 255 + 1
+        self._stream_step = step
+        self._stream_clock = StreamClock(self._foc_hz)
+        self._framed = True
+        self._stream_reg = reg
+        try:
+            reply = self._transact(stream_payload(reg, step, self._stream_mark))
+            if not reply or reply[-1] != 0:
+                raise ValueError("no data log")
+            self._stream_bad = 0
+        except (ValueError, serial.SerialException, OSError):
+            # The log goes on with the polled rpm.
+            self._stream_bad += 1
+            self._stream_next = time.monotonic() + STREAM_RETRY_S
+            self._stream_stop()
+
+    def _stream_stop(self):
+        if not self._framed:
+            return
+        self._stream_reg = 0
+        for _attempt in range(2):
+            try:
+                self._transact(stream_payload(0, 0, 0))
+                break
+            except (ValueError, serial.SerialException, OSError):
+                continue
+        # The board sends the packet it was filling, then it is silent again.
+        try:
+            self._read_framed(0.02)
+        except (serial.SerialException, OSError):
+            pass
+        self._framed = False
+        self._rx.clear()
+
+    def _take_stream(self, body):
+        if self._stream_reg == 0:
+            return
+        found = parse_stream(body, self._stream_mark)
+        if found is None:
+            return
+        tick, values = found
+        wire_s = (4 + len(body)) * 10.0 / BAUD
+        times = self._stream_clock.times(tick, len(values), self._stream_step, time.time(), wire_s)
+        if times is not None:
+            self._on_series(list(zip(times, values)))
+
+    def _next_frame(self):
+        """One whole packet out of the received bytes, or None."""
+        while len(self._rx) >= 4:
+            header = struct.unpack_from("<I", self._rx)[0]
+            kind = packet_type(header)
+            size = 4
+            good = header_crc_ok(header) and kind in (DATA_PACKET, ACK, NACK)
+            if good and kind != NACK:
+                size += payload_length(header) + (2 if self._data_crc else 0)
+                good = size <= FRAME_MAX
+            if not good:
+                del self._rx[0]
+                continue
+            if len(self._rx) < size:
+                return None
+            body = bytes(self._rx[4:size])
+            del self._rx[:size]
+            return header, body
+        return None
+
+    def _read_framed(self, timeout):
+        """Read a reply while the board also sends its stream. Stream packets go to the log."""
+        deadline = time.monotonic() + max(timeout, 0.0)
+        while True:
+            packet = self._next_frame()
+            if packet is not None:
+                if packet_type(packet[0]) != DATA_PACKET:
+                    return packet
+                body = packet[1][:-2] if self._data_crc else packet[1]
+                self._take_stream(body)
+                continue
+            if time.monotonic() >= deadline:
+                return None
+            chunk = self._ser.read(max(1, getattr(self._ser, "in_waiting", 0)))
+            if chunk:
+                self._rx.extend(chunk)
+
     def _transact(self, payload):
         # The board only speaks when asked. Bytes already here are a late reply to
         # an older request, and reading them would shift every answer by one.
         late = getattr(self._ser, "in_waiting", 0)
-        if late:
+        if self._framed:
+            if late:
+                self._rx.extend(self._ser.read(late))
+            while self._read_framed(0.0) is not None:
+                pass
+        elif late:
             self._ser.read(late)
         self._write_request(payload)
         deadline = time.monotonic() + 0.5
@@ -1224,6 +1428,9 @@ class BoardLink:
                 return body
             if packet_type(kind) == NACK:
                 raise serial.SerialException("board nack %d" % ((kind >> 8) & 0xFF))
+            if packet_type(kind) == DATA_PACKET:
+                # A stream that an earlier session left on. The loop stops it.
+                self._framed = True
         raise serial.SerialException("no reply")
 
     def _write(self, data):
@@ -1243,6 +1450,8 @@ class BoardLink:
         uart_tx.write_parts(self._write, struct.pack("<I", data_header(len(payload))), wire)
 
     def _read_packet(self, timeout):
+        if self._framed:
+            return self._read_framed(timeout)
         deadline = time.monotonic() + max(timeout, 0.0)
         header_bytes = self._read_exact(4, deadline)
         if header_bytes is None:

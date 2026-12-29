@@ -93,6 +93,17 @@ _echo: Dict[str, float] = {}
 _write_wake: List = []
 # Mode the board reports, by name, with the host time it was first seen.
 _modes: Deque[Tuple[float, str]] = collections.deque(maxlen=500)
+# rpm the board sends by itself every 2 ms, as (host time, rpm). Only for the log:
+# the live value stays the polled one. Two seconds are kept.
+SERIES_KEEP = 1000
+# A gap longer than this is a lost packet, and the log takes the polled value.
+SERIES_HOLD_S = 0.006
+_series: Deque[Tuple[float, float]] = collections.deque(maxlen=SERIES_KEEP)
+_series_count: int = 0
+_series_wanted: bool = False
+_series_hold: float = SERIES_HOLD_S
+# Which driver sends the series and how fast, for the capture metadata.
+_series_info: Dict[str, Any] = {}
 
 
 def catalog() -> List[Tuple[str, str, str]]:
@@ -145,6 +156,71 @@ def publish(sample: Dict[str, Any], t_host: Optional[float] = None) -> None:
                 _avg[key] = avg
         _t_host = now
         _connected_hint = True
+
+
+def want_rpm_series(on: bool) -> None:
+    """Studio sets this while it logs dl.rpm. Drive Link then starts the board's stream."""
+    global _series_wanted, _series_count, _series_hold
+    with _lock:
+        _series_wanted = bool(on)
+        if on:
+            _series.clear()
+            _series_count = 0
+            _series_hold = SERIES_HOLD_S
+            _series_info.clear()
+
+
+def rpm_series_wanted() -> bool:
+    return _series_wanted
+
+
+def add_rpm_series(rows: List[Tuple[float, float]]) -> None:
+    global _series_count
+    with _lock:
+        for t, rpm in rows:
+            # A better clock fit can move a packet by a little. Keep the times rising.
+            if not _series or t > _series[-1][0]:
+                _series.append((float(t), float(rpm)))
+                _series_count += 1
+
+
+def note_rpm_series(driver: str, step_ms: float, measured_ms: Optional[float] = None,
+                    missed: Optional[int] = None) -> None:
+    """Drive Link says which driver sends the series, and what interval really arrives."""
+    global _series_hold
+    with _lock:
+        # A value stays good over two lost messages.
+        _series_hold = max(SERIES_HOLD_S, 3.0 * max(step_ms, measured_ms or 0.0) / 1000.0 + 0.001)
+        _series_info.update({"driver": driver, "asked_ms": step_ms})
+        if measured_ms is not None:
+            _series_info["measured_ms"] = round(measured_ms, 2)
+        if missed is not None:
+            _series_info["missed"] = missed
+
+
+def rpm_series_info() -> Dict[str, Any]:
+    with _lock:
+        return dict(_series_info)
+
+
+def rpm_series_count() -> int:
+    with _lock:
+        return _series_count
+
+
+def rpm_series_until() -> float:
+    """Host time of the newest value, 0 when there is none."""
+    with _lock:
+        return _series[-1][0] if _series else 0.0
+
+
+def rpm_at(t: float) -> Optional[float]:
+    """The board's rpm at host time t, or None when the stream has no value there."""
+    with _lock:
+        for seen, rpm in reversed(_series):
+            if seen <= t:
+                return rpm if t - seen <= _series_hold else None
+    return None
 
 
 def mark_disconnected() -> None:

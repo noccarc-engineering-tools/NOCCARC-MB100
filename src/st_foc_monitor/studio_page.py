@@ -16,6 +16,7 @@ import math
 import os
 import queue
 import re
+import sys
 import threading
 import time
 import tkinter as tk
@@ -123,6 +124,9 @@ TIME_REF_JUMP_UNITS = 5000.0
 TICK_WRAP_BITS = 32
 # HFOT task_1msec_cnt: fill skipped ms (SWD gaps) up to this many ticks per sample.
 HFOT_MS_FILL_MAX = 100
+UI_SAMPLE_S = 0.02
+UI_DRAW_S = 0.028
+CAPTURE_SWITCH_S = 0.001
 
 
 def _sample_at(path: List[Tuple[float, float]], x: float, snap: bool) -> Optional[Tuple[float, float, bool]]:
@@ -384,6 +388,19 @@ class StudioGraph:
             if not use_time and name == x_mode:
                 continue
             path: List[Tuple[float, float]] = []
+            if use_time and x_lock is None:
+                # Live view. Same result as the loop below, several times faster.
+                points = list(points)
+                if points:
+                    times = [t for t, _yv in points]
+                    full_x.append(x_of_time(min(times)))
+                    full_x.append(x_of_time(max(times)))
+                    full_y.extend([yv for _t, yv in points])
+                    path = [((t - t0_run) * scale, yv) for t, yv in points if window_t0 <= t <= window_end]
+                    all_x.extend([xv for xv, _yv in path])
+                    all_y.extend([yv for _xv, yv in path])
+                plotted.append((path, color, name))
+                continue
             for t, yv in points:
                 if use_time:
                     xv_all = x_of_time(t)
@@ -597,7 +614,7 @@ class StudioPage:
         self.continuous = tk.BooleanVar(value=False)
         self.snap_dir = self._read_text("studio_snap_dir.txt") or None
         self.logger: Optional[studio_export.ContinuousLogger] = None
-        self._draw_div = 0
+        self._ui_next_t = 0.0
         self._stop_evt = threading.Event()
         self._worker: Optional[threading.Thread] = None
         self._ui_q: queue.Queue = queue.Queue(maxsize=8)
@@ -633,6 +650,7 @@ class StudioPage:
         self._rt_chip_last_t = 0.0
         self._rt_status_last_t = 0.0
         self._ui_draw_last_t = 0.0
+        self._ui_draw_cost_s = 0.0
         self._ms_fill = None  # (t0, t1, d_tick) from last feed (Tk poll densify)
         self._ui_hfot_prev = None  # last HFOT cnt applied on UI thread
         self._ui_hfot_t_prev = None
@@ -3563,7 +3581,16 @@ class StudioPage:
             ],
             "drive_mode": drive_link_share.mode_log(time.time())[0][1] or None,
         }
-        self.logger = studio_export.ContinuousLogger(folder, cols, meta)
+        # dl.rpm in the log comes from the board's own 2 ms stream, at the time of each row.
+        timed = {
+            w["display"]: drive_link_share.rpm_at
+            for w in self.watches
+            if w.get("kind") == "drive_link" and w.get("drive_key") == "rpm"
+        }
+        if timed:
+            drive_link_share.want_rpm_series(True)
+        self.logger = studio_export.ContinuousLogger(
+            folder, cols, meta, timed=timed, timed_until=drive_link_share.rpm_series_until)
         self._set_export_lbl("Log writing")
         return True
 
@@ -3581,8 +3608,14 @@ class StudioPage:
             hz = None
         try:
             log.close(extra_meta={"achieved_hz": hz, "drive_mode_log": self._drive_mode_log(log.t0)})
+            if drive_link_share.rpm_series_wanted():
+                # Rows with the board's own rpm. The others have the polled rpm.
+                meta = {"rows": log.timed_rows, "values": drive_link_share.rpm_series_count()}
+                meta.update(drive_link_share.rpm_series_info())
+                studio_export.add_metadata(log.meta_path, {"dl_rpm_stream": meta})
         except Exception:
             pass
+        drive_link_share.want_rpm_series(False)
         self._set_export_lbl("Log saved")
         if run_continues:
             self.status.set(
@@ -3652,7 +3685,7 @@ class StudioPage:
         if not self._start_logger_if_needed():
             return
         self.running = True
-        self._draw_div = 0
+        self._ui_next_t = 0.0
         self._t0_run = time.time()
         self._rt_continuous = bool(self.continuous.get())
         self._reset_time_ref_tracker()  # also snapshots Time-ref cache for worker
@@ -3739,6 +3772,9 @@ class StudioPage:
     def _capture_worker(self, hz: int):
         thr_ok, thr_note = studio_rt.boost_current_thread()
         period = 1.0 / max(1, hz)
+        # A drawing window keeps the Python lock for up to 5 ms. The capture must not wait that long.
+        switch_s = sys.getswitchinterval()
+        sys.setswitchinterval(CAPTURE_SWITCH_S)
         fatal = None
         try:
             for t_now in studio_rt.paced_loop(period, self._stop_evt):
@@ -3768,9 +3804,10 @@ class StudioPage:
                             fatal = "log write failed: %s" % exc
                             break
                 self._enqueue_flag_points(sample.get("_flag_early"), sample.get("_flag_late"))
-                # UI gets a thinned stream (~50 Hz); drop if UI is behind.
-                self._draw_div += 1
-                if (self._draw_div % max(1, hz // 50)) == 0:
+                # UI gets a thinned stream (~50 Hz); drop if UI is behind. By time, not by
+                # count: the real read rate is often far below the set rate.
+                if hz <= 60 or t_now >= self._ui_next_t or self._ui_next_t - t_now > 1.0:
+                    self._ui_next_t = t_now + UI_SAMPLE_S
                     try:
                         self._ui_q.put_nowait(("sample", t_now, sample))
                     except queue.Full:
@@ -3783,6 +3820,7 @@ class StudioPage:
                         except queue.Full:
                             pass
         finally:
+            sys.setswitchinterval(switch_s)
             try:
                 self._ui_q.put_nowait(
                     ("done", time.time(), {"fatal": fatal, "thread_prio": thr_note if thr_ok else thr_note})
@@ -4260,11 +4298,13 @@ class StudioPage:
         self._ui_hfot_t_prev = float(t_now)
         self._ms_fill = None
         self._update_dash_card_values()
-        # Graph redraw is expensive — cap ~15 Hz so Run never freezes Tk.
+        # Graph redraw is expensive: at most ~30 Hz, and at most a quarter of the window's time.
         now = time.time()
-        if not self.frozen and (now - self._ui_draw_last_t) >= (1.0 / 15.0):
+        if not self.frozen and abs(now - self._ui_draw_last_t) >= max(UI_DRAW_S, 4.0 * self._ui_draw_cost_s):
             self._ui_draw_last_t = now
+            begin = time.perf_counter()
             self._redraw_graph()
+            self._ui_draw_cost_s = min(0.25, time.perf_counter() - begin)
 
     def _snapshot(self):
         if not self.watches:

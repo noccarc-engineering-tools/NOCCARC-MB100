@@ -23,6 +23,7 @@ the same ampere. Speed is the result of that torque, not a slider.
     python sim/six_step_sim.py --check
 """
 
+import collections
 import importlib.util
 import json
 import math
@@ -31,6 +32,7 @@ import queue
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import tkinter as tk
 from tkinter import filedialog, messagebox
@@ -191,6 +193,16 @@ MACAWI_ANALOG_RPM = 100000.0
 # Section 6.4: the driver stops the motor after 500 ms without a request. A
 # lost echo is sent again after 200 ms, so 200 ms here stays inside that.
 MACAWI_KEEP_MS = 200
+# Section 6.13: status interval in ms, then the tags. Temperature, current and faults
+# every 10 ms is the normal request.
+MACAWI_STATUS = b"S000A#!>="
+# While Studio logs dl.rpm the driver is asked for 3 ms. The message is 26 bytes or
+# 2.26 ms at 115200. With the temperature it is 2.52 ms, too close to 3 ms, so the
+# temperature is read by its own request once a second.
+MACAWI_FAST_MS = 3
+MACAWI_FAST_STATUS = b"S%04X#>=" % MACAWI_FAST_MS
+MACAWI_FAST_BYTES = 26
+MACAWI_TEMP_S = 1.0
 # The board is asked for its mode once a second. Older than this is not shown as real.
 ST_MODE_STALE_S = 5.0
 ST_SOURCE_LABELS = ("Python", "PWM input", "Test duty")
@@ -314,6 +326,167 @@ def crc8_c2(data):
 def panoramix_frame(payload):
     crc = crc8_c2(payload)
     return bytes(payload) + ("%02X" % crc).encode("ascii") + bytes([MACAWI_ETB])
+
+
+class MacawiClock:
+    """Host time of each status message. The driver sends no time of its own.
+
+    The driver sends at a fixed interval, but a USB adapter can hold several messages
+    and deliver them together. The quickest arrivals show the real grid.
+    """
+
+    MEASURE_S = 0.5
+    WINDOW_S = 3.0
+    RECENT_S = 0.15
+
+    def __init__(self, step_s, wire_s):
+        self.asked = step_s
+        self.step = None
+        self.exact = True
+        self.wire = wire_s
+        self.count = 0
+        self.missed = 0
+        self.first = self.last = 0.0
+        self._index = 0
+        self._low = collections.deque()
+        self._recent = collections.deque()
+
+    def measured_ms(self):
+        return 1000.0 * (self.last - self.first) / (self.count - 1) if self.count > 1 else None
+
+    def time_of(self, arrived):
+        """Time the message was sent, or None while the interval is still measured."""
+        if self.count == 0:
+            self.first = arrived
+        self.count += 1
+        self.last = arrived
+        mean = (arrived - self.first) / max(1, self.count - 1)
+        if self.step is None:
+            if arrived - self.first < self.MEASURE_S:
+                return None
+            # The driver may not follow the interval it was asked for.
+            self.exact = abs(mean / self.asked - 1.0) < 0.05
+            self.step = self.asked if self.exact else mean
+        elif not self.exact:
+            self._index *= self.step / mean
+            self.step = mean
+        self._index += 1
+        base = arrived - self.wire - self._index * self.step
+        while self._low and self._low[-1][1] >= base:
+            self._low.pop()
+        self._low.append((arrived, base))
+        while arrived - self._low[0][0] > self.WINDOW_S:
+            self._low.popleft()
+        offset = self._low[0][1]
+        self._recent.append((arrived, base - offset))
+        while arrived - self._recent[0][0] > self.RECENT_S:
+            self._recent.popleft()
+        if arrived - self._recent[0][0] > 0.6 * self.RECENT_S:
+            behind = min(item[1] for item in self._recent)
+            if behind > 0.7 * self.step:
+                # Every recent message is late by whole steps: the driver left some out.
+                skipped = max(1, int(round(behind / self.step)))
+                self._index += skipped
+                self.missed += skipped
+                self._recent.clear()
+        return offset + self._index * self.step
+
+
+class MacawiFastLog:
+    """Reads the port on its own thread while Studio logs the Macawi rpm.
+
+    The window reads on a 10 ms timer and shows only the newest status. The bytes go
+    to it as before through take(). Each rpm goes to the log from here.
+    """
+
+    def __init__(self, port, on_rows):
+        self.port = port
+        self.on_rows = on_rows
+        self.error = None
+        self.clock = MacawiClock(MACAWI_FAST_MS / 1000.0, MACAWI_FAST_BYTES * 10.0 / MACAWI_BAUD)
+        self._buf = bytearray()
+        self._chunks = collections.deque()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="MacawiFastLog", daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        try:
+            while not self._stop.is_set():
+                waiting = self.port.in_waiting
+                if waiting:
+                    data = self.port.read(waiting)
+                    arrived = time.time()
+                    self._chunks.append(data)
+                    self._decode(data, arrived)
+                time.sleep(0.002)
+        except Exception as exc:
+            self.error = exc
+
+    def _decode(self, data, arrived):
+        self._buf.extend(data)
+        rows = []
+        while True:
+            end = self._buf.find(bytes([MACAWI_ETB]))
+            if end < 0:
+                if len(self._buf) > 256:
+                    self._buf.clear()
+                break
+            payload = panoramix_check(bytes(self._buf[:end]))
+            del self._buf[:end + 1]
+            if not payload or panoramix_fields(payload[0])[1] != 1:
+                continue
+            tags = parse_panoramix_status(payload)
+            if "=" not in tags or "!" in tags:
+                # "!" is only in the 10 ms status from before the change.
+                continue
+            try:
+                rpm = hex_signed(tags["="], 24)
+            except ValueError:
+                continue
+            sent = self.clock.time_of(arrived)
+            if sent is not None:
+                rows.append((sent, rpm))
+        if rows:
+            self.on_rows(rows)
+
+    def take(self):
+        """Bytes for the window, in order. A port error shows up here as before."""
+        data = bytearray()
+        while self._chunks:
+            data += self._chunks.popleft()
+        if not data and self.error is not None:
+            raise self.error
+        return bytes(data)
+
+    def stop(self):
+        self._stop.set()
+        if self._thread is not threading.current_thread():
+            self._thread.join(timeout=1.0)
+
+
+def send_on_end_byte(port, byte):
+    """Ask a USB adapter to pass data on as soon as this byte arrives.
+
+    An FTDI adapter otherwise holds short messages for its latency time, 16 ms by
+    default. The event character is a Windows port setting. Other drivers ignore it.
+    """
+    handle = getattr(port, "_port_handle", None)
+    if sys.platform != "win32" or handle is None:
+        return False
+    try:
+        import ctypes
+        from serial import win32
+
+        dcb = win32.DCB()
+        if not win32.GetCommState(handle, ctypes.byref(dcb)):
+            return False
+        dcb.EvtChar = bytes([byte])
+        if not win32.SetCommState(handle, ctypes.byref(dcb)):
+            return False
+        return bool(win32.SetCommMask(handle, win32.EV_ERR | 0x0002))  # 0x0002: EV_RXFLAG
+    except Exception:
+        return False
 
 
 def macawi_source_payload(code):
@@ -1927,6 +2100,7 @@ class DriveLink:
         self.draw_next = 0.0
         self.draw_job = None
         self.plot_dirty = False
+        self.st_shown_t = 0.0
         self.st_mods = None
         self.st_board = None
         self.st_job = None
@@ -1959,6 +2133,7 @@ class DriveLink:
         self.macawi_source = tk.StringVar(value=MACAWI_SOURCE_LABELS[0])
         # Input the Macawi driver last reported, "U" or "A". None before its reply.
         self.macawi_active = None
+        self._macawi_fast_reset()
         # The driver has accepted our status tags. It loses them in a restart.
         self.macawi_tags_ok = False
         self._ti_mode = None
@@ -2097,6 +2272,7 @@ class DriveLink:
         self.plot.pack(fill=tk.BOTH, expand=True)
         self.protocol.trace_add("write", self._on_protocol)
         self.plot.bind("<Configure>", self._on_plot_resize)
+        self.root.bind("<Map>", self._on_page_shown, add="+")
         self.plot.bind("<Button-1>", self._on_press)
         self.plot.bind("<B1-Motion>", self._on_drag)
         self.plot.bind("<ButtonRelease-1>", self._on_release)
@@ -2225,13 +2401,78 @@ class DriveLink:
             # The driver may still hold the last UART speed. Start from 0 rpm.
             self._macawi_enqueue(b"R000000")
 
+    def _macawi_fast_reset(self):
+        # Thread that reads the port during a Studio log, or None.
+        self.macawi_fast = None
+        # Status request the driver last took. It keeps it until the next one or a restart.
+        self.macawi_status = None
+        self.macawi_fast_no = False
+        self.macawi_status_next = 0.0
+        self.macawi_temp_next = 0.0
+
+    def _macawi_fast_wanted(self):
+        try:
+            return bool(self._drive_link_share_mod().rpm_series_wanted())
+        except Exception:
+            return False
+
+    def _macawi_fast_update(self):
+        """3 ms status while Studio logs dl.rpm, 10 ms at all other times."""
+        wanted = self._macawi_fast_wanted()
+        if not wanted:
+            self.macawi_fast_no = False
+        want = wanted and not self.macawi_fast_no
+        if want and self.macawi_fast is None and self.macawi_tags_ok:
+            share = self._drive_link_share_mod()
+            share.note_rpm_series("Macawi", MACAWI_FAST_MS)
+            self.macawi_fast = MacawiFastLog(self.port, share.add_rpm_series)
+        elif not want and self.macawi_fast is not None:
+            self._macawi_fast_stop()
+        ask = MACAWI_FAST_STATUS if self.macawi_fast is not None else MACAWI_STATUS
+        now = time.monotonic()
+        if self.macawi_status is None or not self.connected:
+            return
+        if self.macawi_status != ask:
+            waiting = [item[0] for item in self.req_queue]
+            if self.req_payload is not None:
+                waiting.append(self.req_payload)
+            if now >= self.macawi_status_next and not any((item[0] & 0x7F) == ord("S") for item in waiting):
+                self.macawi_status_next = now + 1.0
+                self._macawi_enqueue(ask)
+        elif self.macawi_fast is not None:
+            clock = self.macawi_fast.clock
+            self._drive_link_share_mod().note_rpm_series(
+                "Macawi", MACAWI_FAST_MS, clock.measured_ms(), clock.missed)
+            if now >= self.macawi_temp_next:
+                self.macawi_temp_next = now + MACAWI_TEMP_S
+                self._macawi_enqueue(b"T!")
+
+    def _macawi_fast_stop(self):
+        fast, self.macawi_fast = self.macawi_fast, None
+        if fast is None:
+            return
+        fast.stop()
+        self.macawi_status_next = 0.0
+        # Replies the thread has already read must not be lost.
+        try:
+            rest = fast.take()
+        except Exception:
+            rest = b""
+        if rest:
+            self._feed_macawi(rest)
+
+    def _macawi_fast_refused(self, note):
+        self.macawi_fast_no = True
+        self._log("%d ms status not possible: %s. The log uses the 10 ms rpm." % (MACAWI_FAST_MS, note))
+
     def _macawi_restarted(self):
         """The driver powered up again: analog input, no tags. Set it up as before, at 0 rpm."""
         self.macawi_tags_ok = False
         self.macawi_active = "A"
         self._log("driver restarted")
         self._macawi_request_source(MACAWI_SOURCE_CODE.get(self.macawi_source.get(), "U"))
-        self._macawi_enqueue(b"S000A#!>=")
+        self.macawi_status = None
+        self._macawi_enqueue(MACAWI_FAST_STATUS if self.macawi_fast is not None else MACAWI_STATUS)
         self._show_macawi_source("Driver restarted")
 
     def _macawi_source_reply(self, code):
@@ -2532,7 +2773,9 @@ class DriveLink:
             self.macawi_tags_ok = False
             self._show_macawi_source()
             self._macawi_set_source()
-            self._macawi_enqueue(b"S000A#!>=")
+            self._macawi_fast_reset()
+            send_on_end_byte(self.port, MACAWI_ETB)
+            self._macawi_enqueue(MACAWI_STATUS)
         elif self._tis310():
             self.status_lbl.configure(text="TIS 310  230400  " + name)
         else:
@@ -2561,7 +2804,7 @@ class DriveLink:
         self.flag_points.clear()
         self.origin = time.monotonic()
         self._reset_drive_share()
-        self.st_board = link_mod.BoardLink()
+        self.st_board = link_mod.BoardLink(on_sample=self._st_sample_to_studio(), **self._st_series_to_studio())
         self.st_board_source = None
         self._forget_st_mode()
         self.connected = True
@@ -2691,6 +2934,35 @@ class DriveLink:
         else:
             self.st_board.send(("speed", rpm))
         self._arm_response(rpm)
+
+    def _st_sample_to_studio(self):
+        """Writes each ST sample to the shared values from the serial thread. No Tk in here.
+
+        The window used to write them on its 20 ms timer. Two samples in one tick
+        left only the last one, and the Studio log lost about one rpm in five.
+        """
+        try:
+            share = self._drive_link_share_mod()
+        except Exception:
+            return None
+
+        def write(sample):
+            try:
+                mode = self.st_active_mode
+                share.publish(dict(sample, mode=mode) if mode else sample)
+            except Exception:
+                # A log value must never stop the motor link.
+                pass
+
+        return write
+
+    def _st_series_to_studio(self):
+        """The board's 2 ms rpm stream, only for a Studio log that has dl.rpm in it."""
+        try:
+            share = self._drive_link_share_mod()
+            return {"on_series": share.add_rpm_series, "series_wanted": share.rpm_series_wanted}
+        except Exception:
+            return {}
 
     def _publish_drive_share(self, sample):
         """Copy ASPEP poll into Studio's Drive Link mirror (no second UART)."""
@@ -2827,10 +3099,6 @@ class DriveLink:
         self.rpm = raw_rpm
         self.temp_c = sample["temp"]
         self.st_fault_text = sample.get("fault", "none")
-        if self.st_active_mode:
-            self._publish_drive_share(dict(sample, mode=self.st_active_mode))
-        else:
-            self._publish_drive_share(sample)
         # Board idle/fault while we thought we were running — next cmd must RUN again.
         try:
             if self.st_motor_running and abs(float(raw_rpm)) < 200.0:
@@ -2856,9 +3124,12 @@ class DriveLink:
             self.st_avg[name].add(now_t, sample[name])
         if self.st_run is not None:
             self.st_run.add(sample)
-        self._show_st_monitors(now_t)
-        if self.st_run is not None and self.st_run.active:
-            self._show_st_performance(self.st_run.current(now_t))
+        # Behind another page these numbers need no more than 4 updates a second.
+        if not self._page_hidden() or not 0.0 <= now_t - self.st_shown_t < 0.25:
+            self.st_shown_t = now_t
+            self._show_st_monitors(now_t)
+            if self.st_run is not None and self.st_run.active:
+                self._show_st_performance(self.st_run.current(now_t))
         self._refresh()
 
     def _show_st_monitors(self, now_t):
@@ -2974,8 +3245,10 @@ class DriveLink:
             return [series("id", "#2563eb", "Id"), series("iq", "#c2410c", "Iq")]
         return [(self._series(), "#2563eb", "rpm")]
 
-    def _plot_points(self):
-        return [point for points, _color, _name in self._plot_traces() for point in points]
+    def _plot_points(self, traces=None):
+        if traces is None:
+            traces = self._plot_traces()
+        return [point for points, _color, _name in traces for point in points]
 
     def _cursor_points(self):
         traces = self._plot_traces()
@@ -3198,7 +3471,16 @@ class DriveLink:
         self._cancel_jobs()
         if board is not None:
             board.disconnect()
+        if self.macawi_fast is not None:
+            self.macawi_fast.stop()
         if self.port is not None:
+            try:
+                if self.macawi_status == MACAWI_FAST_STATUS:
+                    # The driver keeps the interval after we leave.
+                    self.port.write(panoramix_frame(MACAWI_STATUS))
+            except Exception:
+                pass
+            self._macawi_fast_reset()
             try:
                 self.port.close()
             except Exception:
@@ -3485,6 +3767,8 @@ class DriveLink:
             return
         self.req_tries = 0
         letter = chr(payload[0] & 0x7F)
+        if bytes([payload[0] & 0x7F]) + payload[1:] == MACAWI_FAST_STATUS:
+            self._macawi_fast_refused("no reply")
         self.link_note = "no reply %s" % letter
         self._log("no reply " + letter)
         self._set_status("Macawi  no " + letter)
@@ -3504,10 +3788,24 @@ class DriveLink:
         if self.req_wait_job is not None:
             self.root.after_cancel(self.req_wait_job)
             self.req_wait_job = None
+        asked = self.req_payload or b" "
+        asked = bytes([asked[0] & 0x7F]) + asked[1:]
         self.req_wait_id = None
         self.req_payload = None
         letter = chr(payload[0] & 0x7F)
         code = panoramix_error(payload)
+        if letter == "s":
+            # On an error the driver may still have taken a part of it (section 6.13.2).
+            self.macawi_status = asked
+            if code != 0 and asked == MACAWI_FAST_STATUS:
+                self._macawi_fast_refused(MACAWI_ERR.get(code, "error"))
+        if letter == "t" and payload[1:2] == b"!":
+            try:
+                self.temp_c = hex_signed(payload[2:4], 8) + 50.0
+            except ValueError:
+                pass
+            self._macawi_schedule()
+            return True
         if letter == "e":
             self.link_ok = True
             self.link_note = "link"
@@ -3656,9 +3954,14 @@ class DriveLink:
             return
         try:
             self._drain_studio_drive_writes()
-            waiting = self.port.in_waiting
-            if waiting:
-                data = self.port.read(waiting)
+            if self.link_kind == "Macawi":
+                self._macawi_fast_update()
+            if self.macawi_fast is not None:
+                data = self.macawi_fast.take()
+            else:
+                waiting = self.port.in_waiting
+                data = self.port.read(waiting) if waiting else b""
+            if data:
                 try:
                     if self._macawi():
                         self._feed_macawi(data)
@@ -3905,6 +4208,7 @@ class DriveLink:
         self.buf.extend(data)
         got = False
         heard = False
+        status = None
         while True:
             end = self.buf.find(bytes([MACAWI_ETB]))
             if end < 0:
@@ -3922,8 +4226,14 @@ class DriveLink:
                     self._log("CRC reject")
                     self._set_status("Macawi  CRC")
                 continue
+            if self.macawi_status == MACAWI_FAST_STATUS and payload and panoramix_fields(payload[0])[1] == 1:
+                # Three times more messages than the window needs. It shows the newest.
+                status = payload
+                continue
             if self._on_macawi(payload):
                 got = True
+        if status is not None and self._on_macawi(status):
+            got = True
         if heard:
             self._macawi_kick()
         if got:
@@ -4025,9 +4335,23 @@ class DriveLink:
             return self.frozen_flag_points
         return self.flag_points
 
+    def _page_hidden(self):
+        """Another page is in front, or the window is minimised."""
+        return not self.plot.winfo_viewable()
+
+    def _on_page_shown(self, _event=None):
+        """Draw what came in while the page was hidden."""
+        if self.plot_dirty and self.draw_job is None:
+            self.draw_job = self.root.after(1, self._page_shown_draw)
+
+    def _page_shown_draw(self):
+        if self.st_board is not None and self.st_prev_t is not None:
+            self._show_st_monitors(self.st_prev_t)
+        self._flush_draw()
+
     def _flush_draw(self):
         self.draw_job = None
-        if self.frozen or not self.plot_dirty:
+        if self.frozen or not self.plot_dirty or self._page_hidden():
             return
         self.plot_dirty = False
         self.draw_next = time.monotonic() + 0.04
@@ -4036,6 +4360,9 @@ class DriveLink:
     def _refresh(self, force=False):
         """Redraw at most ~25 Hz. Metrics stay on step complete, not every frame."""
         if self.frozen:
+            return
+        if self._page_hidden():
+            self.plot_dirty = True
             return
         now = time.monotonic()
         if force or now >= self.draw_next:
@@ -4051,8 +4378,8 @@ class DriveLink:
             delay_ms = max(1, int((self.draw_next - now) * 1000.0))
             self.draw_job = self.root.after(delay_ms, self._flush_draw)
 
-    def _limits(self):
-        series = self._plot_points()
+    def _limits(self, traces=None):
+        series = self._plot_points(traces)
         if len(series) < 2:
             return None
         amp = self._is_amp_graph()
@@ -4274,8 +4601,9 @@ class DriveLink:
             return y0
         return y1 - (y - top) / float(bottom - top) * (y1 - y0)
 
-    def _show_measure(self):
-        traces = self._plot_traces()
+    def _show_measure(self, traces=None):
+        if traces is None:
+            traces = self._plot_traces()
         snap = self.snap_to_sample.get()
         amp = self._is_amp_graph()
         unit = "A" if amp else "rpm"
@@ -4815,7 +5143,7 @@ class DriveLink:
             waiting = "Waiting for a Panoramix status frame"
         else:
             waiting = "Waiting for rpm from the driver"
-        limits = self._limits()
+        limits = self._limits(traces)
         if limits is None:
             self._geom = None
             c.create_text((left + right) / 2, (top + bottom) / 2, fill="#71717a", font=("Segoe UI", 13),
@@ -4889,7 +5217,7 @@ class DriveLink:
             x, _y = xy(t_ms, y0)
             c.create_line(x, top, x, bottom, fill=color, width=2)
             c.create_text(x + 6, bottom - 16, anchor="sw", fill=color, font=("Segoe UI", 9, "bold"), text=tag)
-        self._show_measure()
+        self._show_measure(traces)
 
     def _grid_step(self, span, divisions):
         raw = max(float(span), 1.0) / float(divisions)

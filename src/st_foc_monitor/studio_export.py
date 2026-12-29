@@ -12,11 +12,16 @@ import os
 import queue
 import threading
 import time
-from typing import Dict, Iterable, List, Optional, Sequence
+from typing import Callable, Dict, Iterable, List, Optional, Sequence
 
 
 # Continuous-log default / UI hint. Capture still limited by SWD + USB.
 CAPTURE_HZ = 2000
+# Longer than one 16 ms stream packet, the reply it can wait for, and the USB.
+TIMED_WAIT_S = 0.1
+# While a log is saved the window stands still, and the Macawi driver stops the motor
+# after 500 ms without a request. So the last rows wait less.
+TIMED_CLOSE_S = 0.03
 
 
 def unique_folder(dest: str, base: str) -> str:
@@ -80,6 +85,13 @@ def write_metadata_json(path: str, meta: dict):
         json.dump(meta, handle, indent=2)
 
 
+def add_metadata(path: str, extra: dict):
+    with open(path, encoding="utf-8") as handle:
+        meta = json.load(handle)
+    meta.update(extra)
+    write_metadata_json(path, meta)
+
+
 class ContinuousLogger:
     """Append-only CSV + JSONL logger for long captures.
 
@@ -87,8 +99,16 @@ class ContinuousLogger:
     by flush/write. If the queue fills, samples are dropped (counted in meta).
     """
 
-    def __init__(self, folder: str, columns: Sequence[str], meta: dict, queue_max: int = 80000):
+    def __init__(self, folder: str, columns: Sequence[str], meta: dict, queue_max: int = 80000,
+                 timed: Optional[Dict[str, Callable[[float], Optional[float]]]] = None,
+                 timed_until: Optional[Callable[[], float]] = None):
         self.folder = folder
+        # Columns with a value for each time. It comes a little later than the row, so
+        # the writer thread waits until timed_until() has passed the row, TIMED_WAIT_S at most.
+        self._timed = dict(timed or {})
+        self._timed_until = timed_until
+        self.timed_rows = 0
+        self._close_by: Optional[float] = None
         self.columns = list(columns)
         self.t0 = time.time()
         self.count = 0
@@ -119,6 +139,18 @@ class ContinuousLogger:
         except queue.Full:
             self.dropped += 1
 
+    def _wait_for_timed(self, t: float):
+        end = time.monotonic() + TIMED_WAIT_S
+        while self._timed_until is None or self._timed_until() < t:
+            now = time.monotonic()
+            if self._stop.is_set():
+                if self._close_by is None:
+                    self._close_by = now + TIMED_CLOSE_S
+                end = min(end, self._close_by)
+            if now >= end or time.time() - t >= TIMED_WAIT_S:
+                break
+            time.sleep(0.002)
+
     def _writer_loop(self):
         n_since_flush = 0
         while True:
@@ -131,6 +163,13 @@ class ContinuousLogger:
             if item is None:
                 break
             t, values = item
+            if self._timed:
+                self._wait_for_timed(t)
+                for col, value_at in self._timed.items():
+                    val = value_at(t)
+                    if val is not None:
+                        values[col] = val
+                        self.timed_rows += 1
             time_ms = (t - self.t0) * 1000.0
             row = {"time_ms": "%.3f" % time_ms}
             payload = {"time_ms": time_ms, "t_s": t}

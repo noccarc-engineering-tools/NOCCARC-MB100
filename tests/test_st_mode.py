@@ -4,10 +4,12 @@ A simulated board answers real packets, so lost and late replies behave as on th
 cable. Needs a screen, no board. Run: python -m unittest test_st_mode
 """
 
+import gc
 import json
 import os
 import struct
 import tempfile
+import threading
 import time
 import tkinter as tk
 import unittest
@@ -30,9 +32,60 @@ class Board:
         # Speed input: 0 Python, 1 PWM, 2 test duty. The board powers up on PWM.
         self.drive, self.source, self.source_asked, self.speeds = True, 1, [], []
         self.lose_source = self.lose_drive = 0
+        self.count_up, self.rpms = False, []
+        # wire: bytes take their time on the UART, and the board can stream its speed.
+        self.wire, self.version, self.no_stream, self.noise = False, False, False, 0
+        self.free_at, self.born = 0.0, time.time()
+        self.stream, self.stream_cfg, self.sent_ticks = None, [], 0
+
+    def true_rpm(self, wall):
+        """6 rpm more every 2 ms, so each value names its own time."""
+        return 6000 + 6 * int((wall - self.born) / 0.002)
+
+    def time_of(self, rpm):
+        return self.born + (rpm - 6000) / 6 * 0.002
+
+    def put(self, data, ready):
+        """One UART line: a packet starts when the one before has left."""
+        start = max(ready, self.free_at)
+        self.free_at = start + len(data) * 10 / 115200
+        if self.noise and len(self.sizes) % self.noise == self.noise - 1:
+            data = data[:3] + data[5:]
+        self.sizes.append(len(data))
+        self.out.append((self.free_at, data))
+
+    sizes = []
+
+    def run_stream(self):
+        """Packets the board filled until now: tick, speeds, mark."""
+        while self.stream is not None:
+            _reg, step, count, mark = self.stream
+            done = self.born + (self.sent_ticks + (count - 1) * step) / 30000
+            if self.mode == SIX or done > time.time():
+                return
+            body = struct.pack("<I", self.sent_ticks) + b"".join(
+                struct.pack("<h", self.true_rpm(self.born + (self.sent_ticks + k * step) / 30000) // 6)
+                for k in range(count)) + bytes([mark, 0])
+            header = self.link.with_header_crc(self.link.DATA_PACKET | (len(body) << 4))
+            self.put(struct.pack("<I", header) + body, time.monotonic() - (time.time() - done))
+            self.sent_ticks += count * step
+
+    def set_stream(self, data):
+        if self.no_stream:
+            return self.reply(b"\x05")
+        size, = struct.unpack_from("<H", data, 6)
+        self.stream = None
+        if size:
+            rate, high, mid_rate, mid, reg, mark = struct.unpack_from("<BBBBHB", data, 8)
+            assert (high, mid_rate, mid) == (1, 255, 0)
+            self.stream = (reg, rate + 1, (size - 6) // 2, mark)
+        self.sent_ticks = int((time.time() - self.born) * 30000)
+        self.stream_cfg.append(self.stream)
+        return self.reply(b"\0")
 
     @property
     def in_waiting(self):
+        self.run_stream()
         now = time.monotonic()
         return sum(len(data) for at, data in self.out if at <= now)
 
@@ -43,6 +96,7 @@ class Board:
     def read(self, count):
         end = time.monotonic() + 0.05
         while time.monotonic() < end:
+            self.run_stream()
             if self.out and self.out[0][0] <= time.monotonic():
                 at, data = self.out.pop(0)
                 if len(data) > count:
@@ -99,8 +153,9 @@ class Board:
                     return self.reply(b"\x02")
             return self.reply(self.report())
         if command == link.motor_command(link.GET_DATA_ELEMENT):
-            body = struct.pack("<hhhhiiHhf", 0, 0, 0, 0, 1600, 1600, 24, 30, 1.0)
-            body += struct.pack("<HiHI", 6, 1600, 0, 0) + b"\0"
+            body = struct.pack("<hhhhiiHhf", 0, 0, 0, 0, self.next_rpm(), 1600, 24, 30, 1.0)
+            body += struct.pack("<HiHI", 6, 1600, 0, 0)
+            body += bytes(42) if self.version else b"\0"
             return self.reply(body)
         if command == link.motor_command(link.DRIVE) and self.drive:
             if data[2] == link.DRIVE_SOURCE:
@@ -113,17 +168,33 @@ class Board:
                 self.lose_drive -= 1
                 return None
             return self.reply(bytes([self.source, 1]) + bytes(15))
+        if self.version and command == link.motor_command(link.EDGE) and data[2] == link.EDGE_INFO:
+            return self.reply(bytes([1, 1]) + struct.pack("<H", 142) + bytes(34) + struct.pack("<H", 30000)
+                              + bytes(28)[: 66 - 40] + b"\0")
         if command == link.motor_command(link.SET_DATA_ELEMENT):
+            if struct.unpack_from("<H", data, 2)[0] == link.motor_register(link.REG_STREAM):
+                return self.set_stream(data)
             self.speeds.append(struct.unpack_from("<i", data, 6)[0])
         if command in (link.motor_command(link.DRIVE), link.motor_command(link.EDGE)) or data[:2] == b"\x19\x01":
             return self.reply(b"\x02")
         return self.reply(b"\0")
+
+    def next_rpm(self):
+        if self.count_up:
+            self.rpms.append(1000 + len(self.rpms))
+            return self.rpms[-1]
+        if self.wire:
+            return self.true_rpm(time.time())
+        return 1600
 
     def report(self):
         return struct.pack("<BBHB", self.mode, self.transition, self.wait, 0)
 
     def reply(self, body, delay=0.012):
         header = self.link.with_header_crc(self.link.ACK | (len(body) << 4))
+        if self.wire:
+            # The request itself, then up to one 1 ms tick on the board.
+            return self.put(struct.pack("<I", header) + body, time.monotonic() + 0.0035)
         self.out.append((time.monotonic() + delay, struct.pack("<I", header) + body))
         self.out.sort(key=lambda item: item[0])
 
@@ -149,6 +220,10 @@ class ModeTests(unittest.TestCase):
             self.link.serial, self.link.BoardLink._connect_session = self.saved
             self.root.destroy()
             self.share.reset()
+            # Tk values of a closed window must be freed here, not on the serial
+            # thread of the next test: Tk makes that thread wait.
+            del self.ui, self.root
+            gc.collect()
 
     def open(self, mode=HALL, **state):
         self.board = Board(self.link, mode)
@@ -299,6 +374,108 @@ class ModeTests(unittest.TestCase):
                 self.assertTrue(os.path.isfile(path))
             finally:
                 view.shutdown()
+
+    def test_every_rpm_reaches_studio(self):
+        self.open(HALL)
+        self.run_for(3, self.settled)
+        seen, stop = [], threading.Event()
+
+        def studio_log():
+            # Studio reads the shared value every 2 to 4 ms.
+            while not stop.is_set():
+                rpm = self.share.get_raw("rpm")
+                if rpm is not None and (not seen or seen[-1] != rpm):
+                    seen.append(rpm)
+                time.sleep(0.002)
+
+        reader = threading.Thread(target=studio_log)
+        reader.start()
+        self.board.count_up = True
+        self.run_for(2)
+        # The window hangs for a moment, e.g. it is dragged. The log must go on.
+        time.sleep(0.5)
+        self.run_for(1)
+        stop.set()
+        reader.join()
+        sent = self.board.rpms[:-2]
+        self.assertGreater(len(sent), 60)
+        self.assertGreaterEqual(len(set(seen) & set(sent)), 0.98 * len(sent))
+        self.assertEqual(self.share.get_raw("mode"), HALL)
+
+    def studio_log(self, folder, seconds, before_stop=None):
+        return test_macawi.studio_log(self, self.share, self.run_for, folder, seconds, before_stop)
+
+    def test_studio_log_gets_a_new_rpm_every_2_ms(self):
+        for mode, reg in ((HALL, 60), (SL, 46)):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder:
+                self.open(mode, wire=True, version=True)
+                self.run_for(3, self.settled)
+                board = self.board
+                self.run_for(0.5)
+                self.assertEqual(board.stream_cfg, [])
+                rows, meta = self.studio_log(folder, 3)
+                self.assertEqual([(cfg[0] >> 6, cfg[1]) for cfg in board.stream_cfg if cfg], [(reg, 60)])
+                self.run_for(1, lambda: board.stream is None)
+                self.assertIsNone(board.stream)
+                rows = [row for row in rows if rows[0][0] + 0.5 < row[0]]
+                changes = [b[0] for a, b in zip(rows, rows[1:]) if a[1] != b[1]]
+                gaps = sorted(b - a for a, b in zip(changes, changes[1:]))
+                self.assertLess(gaps[len(gaps) // 2], 0.0045)
+                self.assertGreater(len(changes), 0.8 * len(rows))
+                late = sorted(t - board.time_of(rpm) for t, rpm in rows)
+                self.assertLess(abs(late[len(late) // 2]), 0.005)
+                self.assertGreater(meta["dl_rpm_stream"]["rows"], 0.8 * len(rows))
+                # After the log the link is as before: polled values, no stream.
+                count = len(self.ui.st_history)
+                self.run_for(0.6)
+                self.assertGreater(len(self.ui.st_history), count + 15)
+                self.ui._toggle()
+
+    def test_stream_with_mode_change_speed_command_and_six_step(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.open(HALL, wire=True, version=True)
+            self.run_for(3, self.settled)
+            board = self.board
+
+            def use():
+                self.pick_input("Python")
+                self.set_rpm(41000)
+                self.run_for(2, lambda: 41000 in board.speeds)
+                self.ui._choose_mode("Sensorless")
+                self.run_for(3, self.settled)
+                self.assertEqual(self.shown(), ("Sensorless", "Sensorless"))
+                self.run_for(1, lambda: board.stream is not None)
+                self.assertEqual(board.stream[0] >> 6, 46)
+                self.ui._choose_mode("Six-step")
+                self.run_for(3, self.settled)
+                self.run_for(0.4)
+                self.assertIsNone(board.stream)
+
+            rows, _meta = self.studio_log(folder, 0.5, use)
+            self.assertIn(41000, board.speeds)
+            # Six-step has no stream: the log goes on with the polled rpm.
+            tail = [rpm for t, rpm in rows if t > rows[-1][0] - 0.3]
+            self.assertGreater(len(set(tail)), 8)
+            self.assertTrue(all(rpm > 0 for rpm in tail))
+
+    def test_stream_refused_or_broken_keeps_the_link(self):
+        for state in ({"no_stream": True}, {"noise": 7}):
+            with self.subTest(**state), tempfile.TemporaryDirectory() as folder:
+                self.open(HALL, wire=True, version=True, **state)
+                self.run_for(3, self.settled)
+                count = len(self.ui.st_history)
+                rows, _meta = self.studio_log(folder, 3)
+                self.assertGreater(len(self.ui.st_history), count + (90 if "no_stream" in state else 25))
+                self.assertGreater(len(set(rpm for _t, rpm in rows)), 60)
+                self.assertEqual(self.shown(), ("Hall FOC", "Hall FOC"))
+                self.ui._toggle()
+
+    def test_stream_left_on_by_a_crashed_app(self):
+        self.open(HALL, wire=True, version=True, stream=(60 << 6 | 17, 60, 8, 9))
+        self.run_for(4, self.settled)
+        self.run_for(1, lambda: self.board.stream is None)
+        self.assertIsNone(self.board.stream)
+        self.assertEqual(self.shown(), ("Hall FOC", "Hall FOC"))
 
     def pick_input(self, name):
         self.ui.st_source.set(name)
